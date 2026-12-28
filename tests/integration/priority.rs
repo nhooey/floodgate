@@ -155,3 +155,52 @@ fn cli_env_vars_propagate_priority_class_and_task_epoch() {
 
     handle.stop().unwrap();
 }
+
+#[test]
+fn bulk_alias_queues_below_normal_and_interactive() {
+    let tmp = TempDir::new().unwrap();
+    let tel = FakeTelemetry::nominal();
+    let (paths, handle) = start_test_daemon(&tmp, tel, 1);
+
+    let mut holder = TestClient::connect_and_acquire(&paths.socket_path, "holder");
+    assert!(matches!(holder.next_msg(), ServerMessage::Granted { .. }));
+
+    let bin = env!("CARGO_BIN_EXE_resource-gate");
+    let bulk_child = Command::new(bin)
+        .env_remove("RESOURCE_GATE_ACTIVE")
+        .env_remove("RESOURCE_GATE_CLASS")
+        .args([
+            "--socket",
+            paths.socket_path.to_str().unwrap(),
+            "run",
+            "--class",
+            "bulk",
+            "--no-taskpolicy",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo bulk-ok",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn bulk run");
+
+    let snap = crate::support::wait_for_status(&handle, &paths, |s| s.heavy_slots.queue.len() == 1);
+    assert_eq!(
+        snap.heavy_slots.queue[0].priority_class,
+        PriorityClass::Batch
+    );
+
+    drop(holder);
+    let out = bulk_child.wait_with_output().expect("wait bulk child");
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "bulk-ok");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("held by: holder"),
+        "expected holder info on waiting stderr, got: {stderr}"
+    );
+
+    handle.stop().unwrap();
+}

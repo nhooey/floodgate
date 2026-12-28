@@ -109,6 +109,35 @@
                       enter = 6;
                       exit = 2;
                     };
+                    backfill.qos = "default";
+                    shims.nix = {
+                      subcommands = [
+                        "build"
+                        "develop"
+                        [
+                          "flake"
+                          "check"
+                        ]
+                      ];
+                      passthrough_flags = [ "--dry-run" ];
+                      passthrough_subcommands = [
+                        "eval"
+                        "fmt"
+                        [
+                          "develop"
+                          "--command"
+                        ]
+                      ];
+                      class_rules = [
+                        {
+                          class = "bulk";
+                          args_contain = [
+                            "/.direnv/"
+                            ".direnv/"
+                          ];
+                        }
+                      ];
+                    };
                   };
                 };
               };

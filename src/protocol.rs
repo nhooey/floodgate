@@ -1,6 +1,6 @@
 use crate::core::{
-    HardwareTopology, Holder, MemoryPressure, PressureSignals, PressureState, PriorityClass,
-    QosTier, QueuedRequest, SlotRole, TelemetrySnapshot, ThermalState,
+    HardwareTopology, Holder, HolderSummary, MemoryPressure, PressureSignals, PressureState,
+    PriorityClass, QosTier, QueuedRequest, SlotRole, TelemetrySnapshot, ThermalState,
 };
 use crate::idle::{HumanIdleReading, PowerSource};
 use serde::{Deserialize, Serialize};
@@ -50,11 +50,19 @@ pub enum ClientRequest {
 pub enum ServerMessage {
     Queued {
         position: usize,
+        #[serde(default)]
+        queue_len: usize,
+        #[serde(default)]
+        priority_class: PriorityClass,
         active_slots: usize,
         slot_limit: usize,
         reason: String,
         memory_pressure: MemoryPressure,
         thermal_state: ThermalState,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        holders: Vec<HolderSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        estimated_wait_ms: Option<u64>,
     },
     Granted {
         slot_id: u64,
@@ -96,6 +104,8 @@ pub struct HeavySlotsStatus {
     pub backfill_blocked_reason: Option<String>,
     pub queued: usize,
     pub cap_override: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_slot_duration_ms: Option<u64>,
     pub holders: Vec<Holder>,
     pub queue: Vec<QueuedRequest>,
 }

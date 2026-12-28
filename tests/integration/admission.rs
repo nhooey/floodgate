@@ -30,7 +30,7 @@ fn socket_admission_fifo_ordering_and_status_json() {
     assert!(matches!(
         c1.next_msg(),
         ServerMessage::Granted {
-            qos: QosTier::Utility,
+            qos: QosTier::Default,
             active_slots: 1,
             slot_limit: 2,
             ..
@@ -48,15 +48,22 @@ fn socket_admission_fifo_ordering_and_status_json() {
     ));
 
     let mut c3 = TestClient::connect_and_acquire(&paths.socket_path, "job-3");
-    assert!(matches!(
-        c3.next_msg(),
+    match c3.next_msg() {
         ServerMessage::Queued {
             position: 1,
+            queue_len: 1,
             active_slots: 2,
             slot_limit: 2,
+            holders,
             ..
+        } => {
+            assert_eq!(holders.len(), 2);
+            let holder_cmds: Vec<&str> = holders.iter().map(|h| h.command.as_str()).collect();
+            assert!(holder_cmds.contains(&"job-1"));
+            assert!(holder_cmds.contains(&"job-2"));
         }
-    ));
+        other => panic!("expected Queued with holder summaries, got {other:?}"),
+    }
 
     let mut c4 = TestClient::connect_and_acquire(&paths.socket_path, "job-4");
     assert!(matches!(
@@ -200,7 +207,7 @@ fn scripted_counter_series_warn_relaxes_and_admits_queued_client() {
         grant,
         ServerMessage::Granted {
             slot_limit: 1,
-            qos: QosTier::Background,
+            qos: QosTier::Utility,
             ..
         }
     ));

@@ -1,5 +1,8 @@
 use crate::config::{RoleArgsConfig, RoleEnvConfig};
-use crate::core::{IdleAdmissionRequest, PriorityClass, QosTier, SlotRole};
+use crate::core::{
+    HolderSummary, IdleAdmissionRequest, MemoryPressure, PriorityClass, QosTier, SlotRole,
+    ThermalState,
+};
 use crate::epoch::resolve_task_epoch;
 use crate::idle::HumanIdleReading;
 use crate::paths::GatePaths;
@@ -97,7 +100,7 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
         return spawn_and_forward_signals(
             &opts.command,
             opts.arg0.as_deref(),
-            QosTier::Utility,
+            QosTier::Default,
             true,
             None,
             None,
@@ -172,13 +175,16 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
                     SlotRole::Backfill => "backfill",
                     SlotRole::Idle => "idle",
                 };
-                // Backfill PRIO_DARWIN_BG is enforced and cleared live by the unsandboxed daemon;
-                // spawn under Utility so sandbox-exec does not EPERM on `taskpolicy -b`.
-                let spawn_qos = if acquired.role == SlotRole::Backfill {
-                    QosTier::Utility
-                } else {
-                    acquired.qos
-                };
+                // When the daemon enforces Background QoS live via PRIO_DARWIN_BG on backfill slots,
+                // spawn unclamped (Default) so sandbox-exec does not EPERM on `taskpolicy -b` and so
+                // live promotion (`clear_background_qos`) restores full P-core scheduling rather than
+                // remaining permanently clamped by `taskpolicy -c utility`.
+                let spawn_qos =
+                    if acquired.role == SlotRole::Backfill && acquired.qos == QosTier::Background {
+                        QosTier::Default
+                    } else {
+                        acquired.qos
+                    };
                 (
                     Some(acquired.stream),
                     Some(acquired.slot_id),
@@ -193,11 +199,11 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
                     "resource-gate: warning: permission denied connecting to {} ({err}); likely sandboxed — configure runtime_dir or RESOURCE_GATE_RUNTIME_DIR, running directly",
                     opts.socket_path.display()
                 );
-                (None, None, QosTier::Utility, "direct", None, None)
+                (None, None, QosTier::Default, "direct", None, None)
             }
             Err(err) => {
                 eprintln!("resource-gate: warning: daemon unavailable ({err}), running directly");
-                (None, None, QosTier::Utility, "direct", None, None)
+                (None, None, QosTier::Default, "direct", None, None)
             }
         };
 
@@ -366,14 +372,27 @@ fn acquire_slot(
             }
             ServerMessage::Queued {
                 position,
+                queue_len,
+                priority_class,
                 active_slots,
                 slot_limit,
                 reason,
                 memory_pressure,
                 thermal_state,
+                holders,
+                estimated_wait_ms,
             } => {
-                let notice = format!(
-                    "resource-gate: waiting (pos {position}, slots {active_slots}/{slot_limit}, mem {memory_pressure}, thermal {thermal_state}): {reason}"
+                let notice = format_queued_notice(
+                    position,
+                    queue_len,
+                    priority_class,
+                    active_slots,
+                    slot_limit,
+                    memory_pressure,
+                    thermal_state,
+                    &reason,
+                    &holders,
+                    estimated_wait_ms,
                 );
                 if notice != last_printed {
                     eprintln!("{notice}");
@@ -409,7 +428,17 @@ fn probe_taskpolicy(bin: &Path, args: &[&str]) -> bool {
 
 fn resolve_taskpolicy_invocation(bin: &Path, qos: QosTier) -> Option<Vec<&'static str>> {
     match qos {
-        QosTier::Utility => Some(vec!["-c", "utility"]),
+        QosTier::Default => None,
+        QosTier::Utility => {
+            if probe_taskpolicy(bin, &["-c", "utility"]) {
+                Some(vec!["-c", "utility"])
+            } else {
+                eprintln!(
+                    "resource-gate: warning: taskpolicy -c utility unavailable (likely sandboxed); executing command directly"
+                );
+                None
+            }
+        }
         QosTier::Background => {
             if probe_taskpolicy(bin, &["-b"]) {
                 Some(vec!["-b"])
@@ -702,8 +731,14 @@ pub fn format_status(read: &DaemonStatusRead, json: bool) -> io::Result<String> 
                 Some(util) => format!("{:.0}%", util * 100.0),
                 None => "n/a".to_string(),
             };
+            let queue_summary = format_queue_class_breakdown(&s.heavy_slots.queue);
+            let median_str = s
+                .heavy_slots
+                .estimated_slot_duration_ms
+                .map(|ms| format!(", median ~{}", format_duration_short(ms / 1000)))
+                .unwrap_or_default();
             let mut out = format!(
-                "resource-gate: online (pid {})\n  pressure:    {} (for {age_str}, kernel level {} [{}], avail {avail_str})\n  paging:      swap-in {:.1} MiB/s, swap-out {:.1} MiB/s, headroom {headroom_str}\n  heavy slots: {}/{} active, {} queued\n  idle:        {human_idle_str}, power {}, lease {idle_lease_str}\n  jobserver:   {}/{} in use (target {})\n  memory:      compressor {:.2} GiB, swap {:.2} GiB\n  thermal:     {} (qos {}, cpu {cpu_str}, load1m {:.2})",
+                "resource-gate: online (pid {})\n  pressure:    {} (for {age_str}, kernel level {} [{}], avail {avail_str})\n  paging:      swap-in {:.1} MiB/s, swap-out {:.1} MiB/s, headroom {headroom_str}\n  heavy slots: {}/{} active, {} queued{queue_summary}{median_str}\n  idle:        {human_idle_str}, power {}, lease {idle_lease_str}\n  jobserver:   {}/{} in use (target {})\n  memory:      compressor {:.2} GiB, swap {:.2} GiB\n  thermal:     {} (qos {}, cpu {cpu_str}, load1m {:.2})",
                 s.daemon_pid,
                 s.pressure.state,
                 s.telemetry.raw_pressure_level,
@@ -728,8 +763,132 @@ pub fn format_status(read: &DaemonStatusRead, json: bool) -> io::Result<String> 
             } else if let Some(ref exit) = s.pressure.signals.exit_condition {
                 out.push_str(&format!("\n  exit:        {exit}"));
             }
+            if let Some(ref bf_reason) = s.heavy_slots.backfill_blocked_reason {
+                if s.heavy_slots.active > 0 || s.heavy_slots.queued > 0 {
+                    out.push_str(&format!("\n  backfill:    blocked ({bf_reason})"));
+                }
+            }
+            if !s.heavy_slots.holders.is_empty() {
+                out.push_str("\n  holders:");
+                for holder in &s.heavy_slots.holders {
+                    let elapsed = format_duration_short(
+                        s.telemetry
+                            .timestamp_ms
+                            .saturating_sub(holder.acquired_at_ms)
+                            / 1000,
+                    );
+                    let cmd = truncate_command(&holder.command, 72);
+                    out.push_str(&format!(
+                        "\n    - [{}/{}/{}] pid {} ({elapsed}): {cmd}",
+                        holder.role, holder.qos, holder.priority_class, holder.pid
+                    ));
+                }
+            }
+            if !s.heavy_slots.queue.is_empty() {
+                const MAX_DISPLAY_QUEUE: usize = 5;
+                out.push_str("\n  queue:");
+                for (idx, req) in s
+                    .heavy_slots
+                    .queue
+                    .iter()
+                    .take(MAX_DISPLAY_QUEUE)
+                    .enumerate()
+                {
+                    let waited = format_duration_short(
+                        s.telemetry.timestamp_ms.saturating_sub(req.enqueued_at_ms) / 1000,
+                    );
+                    let cmd = truncate_command(&req.command, 72);
+                    out.push_str(&format!(
+                        "\n    {}. [{}] waiting {waited}: {cmd}",
+                        idx + 1,
+                        req.priority_class
+                    ));
+                }
+                if s.heavy_slots.queue.len() > MAX_DISPLAY_QUEUE {
+                    out.push_str(&format!(
+                        "\n    ... and {} more",
+                        s.heavy_slots.queue.len() - MAX_DISPLAY_QUEUE
+                    ));
+                }
+            }
             Ok(out)
         }
+    }
+}
+
+/// Format a queued-wait stderr line showing position, queue depth, priority class, ETA,
+/// and active slot holders with their elapsed runtime.
+#[allow(clippy::too_many_arguments)]
+pub fn format_queued_notice(
+    position: usize,
+    queue_len: usize,
+    priority_class: PriorityClass,
+    active_slots: usize,
+    slot_limit: usize,
+    memory_pressure: MemoryPressure,
+    thermal_state: ThermalState,
+    reason: &str,
+    holders: &[HolderSummary],
+    estimated_wait_ms: Option<u64>,
+) -> String {
+    let pos_part = if queue_len > 0 {
+        format!("pos {position}/{queue_len}")
+    } else {
+        format!("pos {position}")
+    };
+    let eta_part = estimated_wait_ms
+        .map(|ms| format!(", eta ~{}", format_duration_short(ms / 1000)))
+        .unwrap_or_default();
+    let holder_part = if holders.is_empty() {
+        String::new()
+    } else {
+        let items: Vec<String> = holders
+            .iter()
+            .map(|h| {
+                let elapsed = format_duration_short(h.elapsed_ms / 1000);
+                let cmd = truncate_command(&h.command, 56);
+                format!("{cmd} ({elapsed}, {})", h.role)
+            })
+            .collect();
+        format!("; held by: {}", items.join(", "))
+    };
+    format!(
+        "resource-gate: waiting ({pos_part}, class {priority_class}, slots {active_slots}/{slot_limit}, mem {memory_pressure}, thermal {thermal_state}{eta_part}): {reason}{holder_part}"
+    )
+}
+
+fn format_queue_class_breakdown(queue: &[crate::core::QueuedRequest]) -> String {
+    if queue.is_empty() {
+        return String::new();
+    }
+    let classes = [
+        PriorityClass::Interactive,
+        PriorityClass::Normal,
+        PriorityClass::Batch,
+        PriorityClass::Idle,
+    ];
+    let parts: Vec<String> = classes
+        .into_iter()
+        .filter_map(|class| {
+            let count = queue.iter().filter(|q| q.priority_class == class).count();
+            (count > 0).then(|| format!("{count} {class}"))
+        })
+        .collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", parts.join(", "))
+    }
+}
+
+fn truncate_command(command: &str, max_chars: usize) -> String {
+    let trimmed = command.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let keep = max_chars.saturating_sub(3);
+        let prefix: String = trimmed.chars().take(keep).collect();
+        format!("{prefix}...")
     }
 }
 
@@ -744,5 +903,160 @@ fn format_duration_short(total_secs: u64) -> String {
         let hours = total_secs / 3600;
         let mins = (total_secs % 3600) / 60;
         format!("{hours}h {mins}m")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{
+        HardwareTopology, Holder, PressureSignals, PressureState, QueuedRequest, TelemetrySnapshot,
+    };
+    use crate::idle::PowerSource;
+    use crate::protocol::{HeavySlotsStatus, IdleStatus, JobserverStatus, PressureStatus};
+
+    #[test]
+    fn format_queued_notice_includes_holders_elapsed_class_and_eta() {
+        let holders = vec![HolderSummary {
+            id: 72,
+            pid: 4242,
+            role: SlotRole::Primary,
+            qos: QosTier::Default,
+            priority_class: PriorityClass::Normal,
+            command: "nix build --out-link /tmp/devenv-shell .#devShells".to_string(),
+            elapsed_ms: (60 + 44) * 60 * 1_000,
+        }];
+        let line = format_queued_notice(
+            1,
+            58,
+            PriorityClass::Interactive,
+            1,
+            2,
+            MemoryPressure::Normal,
+            ThermalState::Nominal,
+            "slots full (1/2)",
+            &holders,
+            Some(135_000),
+        );
+        assert!(line.contains("pos 1/58"), "line: {line}");
+        assert!(line.contains("class interactive"), "line: {line}");
+        assert!(line.contains("eta ~2m 15s"), "line: {line}");
+        assert!(line.contains("held by: nix build"), "line: {line}");
+        assert!(line.contains("(1h 44m, primary)"), "line: {line}");
+    }
+
+    #[test]
+    fn format_status_displays_active_holders_and_queue_breakdown() {
+        let snapshot = StatusSnapshot {
+            schema_version: 2,
+            updated_at_ms: 200_000,
+            daemon_pid: 999,
+            started_at_ms: 1_000,
+            socket_path: "/tmp/rg.sock".to_string(),
+            jobserver_fifo_path: "/tmp/rg.fifo".to_string(),
+            heavy_slots: HeavySlotsStatus {
+                active: 1,
+                limit: 2,
+                primary_limit: 1,
+                backfill_limit: 0,
+                backfill_blocked_reason: Some("cpu utilization 82% > watermark 70%".to_string()),
+                queued: 2,
+                cap_override: None,
+                estimated_slot_duration_ms: Some(45_000),
+                holders: vec![Holder {
+                    id: 72,
+                    pid: 4242,
+                    command: "nix build .#devenv".to_string(),
+                    acquired_at_ms: 100_000,
+                    qos: QosTier::Default,
+                    role: SlotRole::Primary,
+                    priority_class: PriorityClass::Normal,
+                    task_epoch_ms: 100_000,
+                    child_pid: None,
+                    fifo_path: None,
+                }],
+                queue: vec![
+                    QueuedRequest {
+                        id: 73,
+                        pid: 4300,
+                        command: "nix flake check".to_string(),
+                        enqueued_at_ms: 190_000,
+                        priority_class: PriorityClass::Interactive,
+                        task_epoch_ms: 190_000,
+                        allow_backfill: false,
+                    },
+                    QueuedRequest {
+                        id: 74,
+                        pid: 4301,
+                        command: "nix build --out-link /repo/.direnv/profile".to_string(),
+                        enqueued_at_ms: 140_000,
+                        priority_class: PriorityClass::Batch,
+                        task_epoch_ms: 140_000,
+                        allow_backfill: false,
+                    },
+                ],
+            },
+            jobserver: JobserverStatus {
+                in_use: 2,
+                available: 8,
+                target: 10,
+                pool_size: 10,
+                cap_override: None,
+            },
+            pressure: PressureStatus {
+                state: PressureState::Normal,
+                since_ms: 1_000,
+                reasons: Vec::new(),
+                signals: PressureSignals {
+                    raw_state: PressureState::Normal,
+                    swapin_mib_per_s: 0.0,
+                    swapout_mib_per_s: 0.0,
+                    decompress_mib_per_s: 0.0,
+                    swap_headroom_gib: Some(100.0),
+                    available_memory_pct: Some(65.0),
+                    cpu_utilization: Some(0.82),
+                    warmed_up: true,
+                    exit_condition: None,
+                },
+            },
+            idle: IdleStatus {
+                human_idle: HumanIdleReading::Idle { duration_ms: 5_000 },
+                power_source: PowerSource::Ac,
+                active_lease: None,
+            },
+            telemetry: TelemetrySnapshot {
+                timestamp_ms: 200_000,
+                ..TelemetrySnapshot::default()
+            },
+            topology: HardwareTopology {
+                perf_cores: 8,
+                efficiency_cores: 4,
+                total_memory_bytes: 32 * 1024 * 1024 * 1024,
+            },
+            recommended_qos: QosTier::Default,
+            admission_blocked_reason: None,
+        };
+
+        let text = format_status(&DaemonStatusRead::Online(Box::new(snapshot)), false).unwrap();
+        assert!(
+            text.contains("2 queued (1 interactive, 1 batch), median ~45s"),
+            "text:\n{text}"
+        );
+        assert!(
+            text.contains("backfill:    blocked (cpu utilization 82% > watermark 70%)"),
+            "text:\n{text}"
+        );
+        assert!(
+            text.contains("[primary/default/normal] pid 4242 (1m 40s): nix build .#devenv"),
+            "text:\n{text}"
+        );
+        assert!(
+            text.contains("1. [interactive] waiting 10s: nix flake check"),
+            "text:\n{text}"
+        );
+        assert!(
+            text.contains("2. [batch] waiting 1m 0s: nix build --out-link /repo/.direnv/profile"),
+            "text:\n{text}"
+        );
     }
 }

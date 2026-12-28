@@ -150,18 +150,21 @@ impl fmt::Display for ThermalState {
 }
 
 /// macOS `taskpolicy` QoS tier recommended by the daemon for newly admitted commands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QosTier {
-    /// `taskpolicy -c utility`: yields interactive foreground work, may use P-cores and E-cores.
+    /// No `taskpolicy` QoS clamp: runs at standard default QoS so P-cores and E-cores are both used.
+    Default,
+    /// `taskpolicy -c utility`: clamps to Utility QoS (strongly E-core-biased on Apple Silicon).
     Utility,
-    /// `taskpolicy -b`: background QoS, restricted to E-cores on Apple Silicon.
+    /// `taskpolicy -b` / `PRIO_DARWIN_BG`: background QoS, restricted to E-cores with throttled I/O.
     Background,
 }
 
 impl fmt::Display for QosTier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Default => write!(f, "default"),
             Self::Utility => write!(f, "utility"),
             Self::Background => write!(f, "background"),
         }
@@ -559,13 +562,13 @@ impl Default for BudgetPolicyConfig {
                 heavy_slots: 2,
                 jobserver_fraction: Some(1.0),
                 jobserver_tokens: None,
-                qos: QosTier::Utility,
+                qos: QosTier::Default,
             },
             elevated: StateBudgetPolicy {
                 heavy_slots: 1,
                 jobserver_fraction: Some(0.5),
                 jobserver_tokens: None,
-                qos: QosTier::Background,
+                qos: QosTier::Utility,
             },
             pressured: StateBudgetPolicy {
                 heavy_slots: 0,
@@ -591,7 +594,9 @@ impl Default for BudgetPolicyConfig {
 pub enum PriorityClass {
     Interactive = 0,
     #[default]
+    #[serde(alias = "heavy")]
     Normal = 1,
+    #[serde(alias = "bulk", alias = "low")]
     Batch = 2,
     Idle = 3,
 }
@@ -621,10 +626,10 @@ impl FromStr for PriorityClass {
         match raw.trim().to_ascii_lowercase().as_str() {
             "interactive" => Ok(Self::Interactive),
             "normal" | "heavy" => Ok(Self::Normal),
-            "batch" => Ok(Self::Batch),
+            "batch" | "bulk" | "low" => Ok(Self::Batch),
             "idle" => Ok(Self::Idle),
             other => Err(format!(
-                "invalid priority class '{other}' (expected interactive, normal, batch, or idle)"
+                "invalid priority class '{other}' (expected interactive, normal, batch/bulk, or idle)"
             )),
         }
     }
@@ -642,7 +647,7 @@ impl Default for PriorityPolicyConfig {
     fn default() -> Self {
         Self {
             aging_enabled: true,
-            aging_interval_ms: 120_000,
+            aging_interval_ms: 10 * 60 * 1_000,
             max_aging_promotions: 2,
         }
     }
@@ -657,6 +662,7 @@ pub struct BackfillPolicyConfig {
     pub cpu_dwell_ms: u64,
     pub min_available_memory_pct: f64,
     pub min_swap_headroom_gib: f64,
+    pub qos: QosTier,
 }
 
 impl Default for BackfillPolicyConfig {
@@ -668,6 +674,7 @@ impl Default for BackfillPolicyConfig {
             cpu_dwell_ms: 4_000,
             min_available_memory_pct: 25.0,
             min_swap_headroom_gib: 24.0,
+            qos: QosTier::Default,
         }
     }
 }
@@ -1565,6 +1572,7 @@ pub struct ResourceBudget {
     pub primary_fifo_tokens: usize,
     pub backfill_fifo_tokens: usize,
     pub recommended_qos: QosTier,
+    pub backfill_qos: QosTier,
     pub admission_block_reason: Option<AdmissionBlockReason>,
     pub backfill_block_reason: Option<String>,
 }
@@ -1644,6 +1652,7 @@ pub fn compute_budget(
     };
 
     let recommended_qos = state_qos;
+    let backfill_qos = state_qos.max(policy.backfill.qos);
 
     let primary_slot_limit = if heavy_slot_limit == 0 {
         0
@@ -1667,9 +1676,16 @@ pub fn compute_budget(
     let primary_fifo_tokens = jobserver_token_target.saturating_sub(1).max(1);
     let backfill_fifo_tokens = if controller.state == PressureState::Normal {
         let e_base = topology.efficiency_cores.saturating_sub(1).max(1);
+        let base = match backfill_qos {
+            QosTier::Background => e_base,
+            QosTier::Default | QosTier::Utility => {
+                let half_target = (jobserver_token_target / 2).max(1);
+                half_target.max(e_base).min(primary_fifo_tokens)
+            }
+        };
         match cap_override.jobserver_tokens {
-            Some(override_tokens) => override_tokens.saturating_sub(1).max(1).min(e_base),
-            None => e_base,
+            Some(override_tokens) => override_tokens.saturating_sub(1).max(1).min(base),
+            None => base,
         }
     } else {
         1
@@ -1683,6 +1699,7 @@ pub fn compute_budget(
         primary_fifo_tokens,
         backfill_fifo_tokens,
         recommended_qos,
+        backfill_qos,
         admission_block_reason: block_reason,
         backfill_block_reason,
     }
@@ -1736,20 +1753,43 @@ pub struct QueuedRequest {
     pub allow_backfill: bool,
 }
 
+/// Compact snapshot of an active slot holder reported to queued clients.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HolderSummary {
+    pub id: u64,
+    pub pid: u32,
+    pub role: SlotRole,
+    pub qos: QosTier,
+    #[serde(default)]
+    pub priority_class: PriorityClass,
+    pub command: String,
+    pub elapsed_ms: u64,
+}
+
 /// Effective priority rank after applying configurable anti-starvation aging.
+///
+/// `PriorityClass::Interactive` (rank 0) is a protected express lane: lower classes can age up
+/// to `PriorityClass::Normal` (rank 1) so bulk jobs never starve behind endless normal work,
+/// but aged background work never overtakes interactive commands.
 pub fn effective_priority_rank(
     req: &QueuedRequest,
     now_ms: u64,
     policy: &PriorityPolicyConfig,
 ) -> u8 {
     let base_rank = req.priority_class.rank();
-    if !policy.aging_enabled || policy.aging_interval_ms == 0 || policy.max_aging_promotions == 0 {
+    if base_rank == PriorityClass::Interactive.rank()
+        || !policy.aging_enabled
+        || policy.aging_interval_ms == 0
+        || policy.max_aging_promotions == 0
+    {
         return base_rank;
     }
     let wait_ms = now_ms.saturating_sub(req.enqueued_at_ms);
     let promotions =
         (wait_ms / policy.aging_interval_ms).min(u64::from(policy.max_aging_promotions)) as u8;
-    base_rank.saturating_sub(promotions)
+    base_rank
+        .saturating_sub(promotions)
+        .max(PriorityClass::Normal.rank())
 }
 
 /// Deterministic priority queue sort key: `(effective_class_rank, task_epoch_ms, enqueued_at_ms, id)`.
@@ -1784,12 +1824,22 @@ pub enum GateEvent {
         qos: QosTier,
         fifo_tokens: usize,
     },
+    SetBackgroundQos {
+        id: u64,
+        pid: u32,
+        child_pid: Option<u32>,
+        background: bool,
+    },
     NotifyQueued {
         id: u64,
         position: usize,
+        queue_len: usize,
+        priority_class: PriorityClass,
         active_slots: usize,
         slot_limit: usize,
         reason: String,
+        holders: Vec<HolderSummary>,
+        estimated_wait_ms: Option<u64>,
     },
 }
 
@@ -1943,6 +1993,8 @@ pub fn evaluate_idle_admission(
     Ok(())
 }
 
+const MAX_DURATION_SAMPLES: usize = 16;
+
 /// Immutable priority-queued admission state and single-flight idle-class lease.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GateState {
@@ -1950,6 +2002,7 @@ pub struct GateState {
     pub queue: Vec<QueuedRequest>,
     pub cap_override: CapOverride,
     pub active_idle_holder: Option<Holder>,
+    pub recent_durations_ms: Vec<u64>,
 }
 
 impl GateState {
@@ -1962,6 +2015,140 @@ impl GateState {
             .iter()
             .map(|req| now_ms.saturating_sub(req.enqueued_at_ms))
             .max()
+    }
+
+    /// Median duration of recent completed heavy-slot holders (outlier-resistant against wedged jobs).
+    pub fn median_slot_duration_ms(&self) -> Option<u64> {
+        if self.recent_durations_ms.is_empty() {
+            return None;
+        }
+        let mut sorted = self.recent_durations_ms.clone();
+        sorted.sort_unstable();
+        let mid = sorted.len() / 2;
+        if sorted.len() % 2 == 1 {
+            Some(sorted[mid])
+        } else {
+            Some(sorted[mid - 1].saturating_add(sorted[mid]) / 2)
+        }
+    }
+
+    /// Compact active-holder summaries ordered by acquisition time (oldest first).
+    pub fn holder_summaries(&self, now_ms: u64) -> Vec<HolderSummary> {
+        let mut summaries: Vec<HolderSummary> = self
+            .active_holders
+            .iter()
+            .map(|h| HolderSummary {
+                id: h.id,
+                pid: h.pid,
+                role: h.role,
+                qos: h.qos,
+                priority_class: h.priority_class,
+                command: h.command.clone(),
+                elapsed_ms: now_ms.saturating_sub(h.acquired_at_ms),
+            })
+            .collect();
+        summaries.sort_by_key(|s| (std::cmp::Reverse(s.elapsed_ms), s.id));
+        summaries
+    }
+
+    /// Estimate wait time in milliseconds for the queued request at `queue_index` using recent
+    /// median heavy-slot completion times. Returns `None` when admission is held or no completed
+    /// duration samples exist yet.
+    pub fn estimate_wait_ms(
+        &self,
+        queue_index: usize,
+        budget: &ResourceBudget,
+        now_ms: u64,
+    ) -> Option<u64> {
+        if budget.heavy_slot_limit == 0 || budget.admission_block_reason.is_some() {
+            return None;
+        }
+        let median = self.median_slot_duration_ms()?;
+        let target = self.queue.get(queue_index)?;
+
+        let remaining_floor = (median / 4).max(1);
+        let mut primary_finish: Vec<u64> = self
+            .active_holders
+            .iter()
+            .filter(|h| h.role == SlotRole::Primary)
+            .map(|h| {
+                let elapsed = now_ms.saturating_sub(h.acquired_at_ms);
+                median.saturating_sub(elapsed).max(remaining_floor)
+            })
+            .collect();
+        while primary_finish.len() < budget.primary_slot_limit {
+            primary_finish.push(0);
+        }
+
+        let mut backfill_finish: Vec<u64> = self
+            .active_holders
+            .iter()
+            .filter(|h| h.role == SlotRole::Backfill)
+            .map(|h| {
+                let elapsed = now_ms.saturating_sub(h.acquired_at_ms);
+                median.saturating_sub(elapsed).max(remaining_floor)
+            })
+            .collect();
+        while backfill_finish.len() < budget.backfill_slot_limit {
+            backfill_finish.push(0);
+        }
+
+        // Simulate earliest-finish assignment for queued items 0..queue_index.
+        for req in &self.queue[..queue_index] {
+            let best_primary = primary_finish
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, &t)| t)
+                .map(|(idx, &t)| (idx, t));
+            let best_backfill = if req.allow_backfill {
+                backfill_finish
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, &t)| t)
+                    .map(|(idx, &t)| (idx, t))
+            } else {
+                None
+            };
+            match (best_primary, best_backfill) {
+                (Some((p_idx, p_t)), Some((b_idx, b_t))) => {
+                    if p_t <= b_t {
+                        primary_finish[p_idx] = p_t.saturating_add(median);
+                    } else {
+                        backfill_finish[b_idx] = b_t.saturating_add(median);
+                    }
+                }
+                (Some((p_idx, p_t)), None) => {
+                    primary_finish[p_idx] = p_t.saturating_add(median);
+                }
+                (None, Some((b_idx, b_t))) => {
+                    backfill_finish[b_idx] = b_t.saturating_add(median);
+                }
+                (None, None) => return None,
+            }
+        }
+
+        let earliest_primary = primary_finish.into_iter().min();
+        let earliest_backfill = if target.allow_backfill {
+            backfill_finish.into_iter().min()
+        } else {
+            None
+        };
+        match (earliest_primary, earliest_backfill) {
+            (Some(p), Some(b)) => Some(p.min(b)),
+            (Some(p), None) => Some(p),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn record_duration(&mut self, duration_ms: u64) {
+        if duration_ms == 0 {
+            return;
+        }
+        if self.recent_durations_ms.len() >= MAX_DURATION_SAMPLES {
+            self.recent_durations_ms.remove(0);
+        }
+        self.recent_durations_ms.push(duration_ms);
     }
 
     /// Pure transition: enqueue a new client request using default priority aging policy.
@@ -1988,9 +2175,12 @@ impl GateState {
                 .iter()
                 .any(|e| matches!(e, GateEvent::NotifyQueued { id, .. } if *id == req_id));
             if !already_notified {
+                let queued_req = &admitted_state.queue[pos];
                 events.push(GateEvent::NotifyQueued {
                     id: req_id,
                     position: pos + 1,
+                    queue_len: admitted_state.queue.len(),
+                    priority_class: queued_req.priority_class,
                     active_slots: admitted_state.active_holders.len(),
                     slot_limit: budget.heavy_slot_limit,
                     reason: format_wait_reason(
@@ -1998,6 +2188,8 @@ impl GateState {
                         budget.heavy_slot_limit,
                         budget.admission_block_reason.as_ref(),
                     ),
+                    holders: admitted_state.holder_summaries(now_ms),
+                    estimated_wait_ms: admitted_state.estimate_wait_ms(pos, budget, now_ms),
                 });
             }
         }
@@ -2071,7 +2263,10 @@ impl GateState {
         let mut next = self.clone();
         let removed_holder = if let Some(idx) = next.active_holders.iter().position(|h| h.id == id)
         {
-            next.active_holders.remove(idx);
+            let removed = next.active_holders.remove(idx);
+            if now_ms > removed.acquired_at_ms {
+                next.record_duration(now_ms.saturating_sub(removed.acquired_at_ms));
+            }
             true
         } else {
             false
@@ -2098,7 +2293,7 @@ impl GateState {
         let (admitted_state, mut events) = next.drain_admissible(budget, now_ms, priority);
 
         if !admitted_state.queue.is_empty() {
-            events.extend(admitted_state.queued_notifications(budget));
+            events.extend(admitted_state.queued_notifications(budget, now_ms));
         }
 
         (admitted_state, events)
@@ -2143,8 +2338,12 @@ impl GateState {
                 || prev.backfill_block_reason != budget.backfill_block_reason
         });
 
-        if (!events.is_empty() || budget_changed) && !admitted_state.queue.is_empty() {
-            events.extend(admitted_state.queued_notifications(budget));
+        let queue_affecting_event = events
+            .iter()
+            .any(|e| matches!(e, GateEvent::Grant { .. } | GateEvent::Promote { .. }));
+
+        if (queue_affecting_event || budget_changed) && !admitted_state.queue.is_empty() {
+            events.extend(admitted_state.queued_notifications(budget, now_ms));
         }
 
         (admitted_state, events)
@@ -2219,7 +2418,24 @@ impl GateState {
             });
         }
 
-        // 2. Admit queued jobs into available primary slots in strict priority order.
+        // 2. Reconcile running backfill holders' live QoS when pressure escalates or relaxes.
+        for holder in &mut self.active_holders {
+            if holder.role == SlotRole::Backfill && holder.qos != budget.backfill_qos {
+                let was_bg = holder.qos == QosTier::Background;
+                let now_bg = budget.backfill_qos == QosTier::Background;
+                holder.qos = budget.backfill_qos;
+                if was_bg != now_bg {
+                    events.push(GateEvent::SetBackgroundQos {
+                        id: holder.id,
+                        pid: holder.pid,
+                        child_pid: holder.child_pid,
+                        background: now_bg,
+                    });
+                }
+            }
+        }
+
+        // 3. Admit queued jobs into available primary slots in strict priority order.
         while active_primary < budget.primary_slot_limit
             && self.active_holders.len() < budget.heavy_slot_limit
             && !self.queue.is_empty()
@@ -2249,7 +2465,7 @@ impl GateState {
             });
         }
 
-        // 3. Admit eligible (`allow_backfill == true`) queued jobs into available backfill slots.
+        // 4. Admit eligible (`allow_backfill == true`) queued jobs into available backfill slots.
         while active_backfill < budget.backfill_slot_limit
             && self.active_holders.len() < budget.heavy_slot_limit
         {
@@ -2262,7 +2478,7 @@ impl GateState {
                 pid: req.pid,
                 command: req.command,
                 acquired_at_ms: now_ms.max(req.enqueued_at_ms),
-                qos: QosTier::Background,
+                qos: budget.backfill_qos,
                 role: SlotRole::Backfill,
                 priority_class: req.priority_class,
                 task_epoch_ms: req.task_epoch_ms,
@@ -2274,7 +2490,7 @@ impl GateState {
             events.push(GateEvent::Grant {
                 id: req.id,
                 role: SlotRole::Backfill,
-                qos: QosTier::Background,
+                qos: budget.backfill_qos,
                 active_slots: self.active_holders.len(),
                 slot_limit: budget.heavy_slot_limit,
                 fifo_tokens: budget.backfill_fifo_tokens,
@@ -2284,21 +2500,27 @@ impl GateState {
         (self, events)
     }
 
-    fn queued_notifications(&self, budget: &ResourceBudget) -> Vec<GateEvent> {
+    fn queued_notifications(&self, budget: &ResourceBudget, now_ms: u64) -> Vec<GateEvent> {
         let reason = format_wait_reason(
             self.active_holders.len(),
             budget.heavy_slot_limit,
             budget.admission_block_reason.as_ref(),
         );
+        let holders = self.holder_summaries(now_ms);
+        let queue_len = self.queue.len();
         self.queue
             .iter()
             .enumerate()
             .map(|(idx, req)| GateEvent::NotifyQueued {
                 id: req.id,
                 position: idx + 1,
+                queue_len,
+                priority_class: req.priority_class,
                 active_slots: self.active_holders.len(),
                 slot_limit: budget.heavy_slot_limit,
                 reason: reason.clone(),
+                holders: holders.clone(),
+                estimated_wait_ms: self.estimate_wait_ms(idx, budget, now_ms),
             })
             .collect()
     }
@@ -2402,7 +2624,8 @@ mod tests {
         assert_eq!(budget.heavy_slot_limit, 2);
         // 8 P-cores + 4 E-cores = 12 total - 2 interactive_reserve = 10 tokens.
         assert_eq!(budget.jobserver_token_target, 10);
-        assert_eq!(budget.recommended_qos, QosTier::Utility);
+        assert_eq!(budget.recommended_qos, QosTier::Default);
+        assert_eq!(budget.backfill_qos, QosTier::Default);
         assert_eq!(budget.admission_block_reason, None);
     }
 
@@ -2426,7 +2649,7 @@ mod tests {
         assert_eq!(budget.heavy_slot_limit, 1);
         // floor(10 * 0.5) = 5 tokens.
         assert_eq!(budget.jobserver_token_target, 5);
-        assert_eq!(budget.recommended_qos, QosTier::Background);
+        assert_eq!(budget.recommended_qos, QosTier::Utility);
         assert_eq!(budget.admission_block_reason, None);
     }
 
@@ -2762,7 +2985,7 @@ mod tests {
         let b_fair = compute_budget(&topo, &ctrl_fair, &cfg, &CapOverride::default(), 0, None);
         assert_eq!(ctrl_fair.state, PressureState::Elevated);
         assert_eq!(b_fair.heavy_slot_limit, 1);
-        assert_eq!(b_fair.recommended_qos, QosTier::Background);
+        assert_eq!(b_fair.recommended_qos, QosTier::Utility);
 
         let mut serious = nominal_telemetry(1_000);
         serious.thermal_state = ThermalState::Serious;
@@ -2823,7 +3046,7 @@ mod tests {
         assert_eq!(ctrl.state, PressureState::Normal);
 
         let budget = compute_budget(&topo, &ctrl, &cfg, &CapOverride::default(), 0, None);
-        assert_eq!(budget.recommended_qos, QosTier::Utility);
+        assert_eq!(budget.recommended_qos, QosTier::Default);
     }
 
     #[test]
@@ -2952,7 +3175,21 @@ mod tests {
 
         let (state, ev_press) = state.on_budget_update(Some(&nom_budget), &press_budget);
         assert_eq!(state.active_holders.len(), 2);
-        assert_eq!(ev_press.len(), 2);
+        assert_eq!(
+            ev_press
+                .iter()
+                .filter(|e| matches!(e, GateEvent::NotifyQueued { .. }))
+                .count(),
+            2
+        );
+        assert!(ev_press.iter().any(|e| matches!(
+            e,
+            GateEvent::SetBackgroundQos {
+                id: 2,
+                background: true,
+                ..
+            }
+        )));
 
         let (state, ev_rel1) = state.release(1, &press_budget);
         assert_eq!(state.active_holders.len(), 1);
@@ -3162,7 +3399,8 @@ mod tests {
             jobserver_token_target: 6,
             primary_fifo_tokens: 5,
             backfill_fifo_tokens: 3,
-            recommended_qos: QosTier::Utility,
+            recommended_qos: QosTier::Default,
+            backfill_qos: QosTier::Default,
             admission_block_reason: None,
             backfill_block_reason: None,
         };
@@ -3247,7 +3485,8 @@ mod tests {
             jobserver_token_target: 6,
             primary_fifo_tokens: 5,
             backfill_fifo_tokens: 1,
-            recommended_qos: QosTier::Utility,
+            recommended_qos: QosTier::Default,
+            backfill_qos: QosTier::Default,
             admission_block_reason: None,
             backfill_block_reason: None,
         };
@@ -3359,7 +3598,8 @@ mod tests {
             jobserver_token_target: 6,
             primary_fifo_tokens: 5,
             backfill_fifo_tokens: 1,
-            recommended_qos: QosTier::Utility,
+            recommended_qos: QosTier::Default,
+            backfill_qos: QosTier::Default,
             admission_block_reason: None,
             backfill_block_reason: None,
         };
@@ -3512,7 +3752,15 @@ mod tests {
         assert_eq!(b.primary_slot_limit, 1);
         assert_eq!(b.backfill_slot_limit, 1);
         assert_eq!(b.primary_fifo_tokens, 9); // 12 - 2 - 1 = 9
-        assert_eq!(b.backfill_fifo_tokens, 3); // 4 E-cores - 1 = 3
+        assert_eq!(b.backfill_fifo_tokens, 5); // target(10) / 2 = 5 for Default backfill QoS
+        assert_eq!(b.backfill_qos, QosTier::Default);
+
+        // Opting into Background backfill QoS restricts backfill to E-cores (4 - 1 = 3 tokens).
+        let mut bg_cfg = cfg;
+        bg_cfg.backfill.qos = QosTier::Background;
+        let b_bg = compute_budget(&topo, &ctrl, &bg_cfg, &CapOverride::default(), 0, None);
+        assert_eq!(b_bg.backfill_qos, QosTier::Background);
+        assert_eq!(b_bg.backfill_fifo_tokens, 3);
 
         // Low available memory blocks backfill even with low CPU.
         snap.timestamp_ms = 11_000;
@@ -3545,7 +3793,8 @@ mod tests {
         assert_eq!(budget.primary_slot_limit, 1);
         assert_eq!(budget.backfill_slot_limit, 1);
         assert_eq!(budget.primary_fifo_tokens, 9);
-        assert_eq!(budget.backfill_fifo_tokens, 3);
+        assert_eq!(budget.backfill_fifo_tokens, 5);
+        assert_eq!(budget.backfill_qos, QosTier::Default);
 
         let make_req = |id: u64, cmd: &str, allow_backfill: bool| QueuedRequest {
             id,
@@ -3565,7 +3814,7 @@ mod tests {
             [GateEvent::Grant {
                 id: 1,
                 role: SlotRole::Primary,
-                qos: QosTier::Utility,
+                qos: QosTier::Default,
                 fifo_tokens: 9,
                 ..
             }]
@@ -3583,19 +3832,50 @@ mod tests {
         ));
         assert_eq!(state.active_holders.len(), 1);
 
-        // Job 3 (`cargo test`, allow_backfill = true) backfills on E-cores!
+        // Job 3 (`cargo test`, allow_backfill = true) backfills with Default QoS under Normal pressure!
         let (state, ev3) = state.enqueue(make_req(3, "cargo test", true), &budget);
         assert!(matches!(
             ev3.as_slice(),
             [GateEvent::Grant {
                 id: 3,
                 role: SlotRole::Backfill,
-                qos: QosTier::Background,
-                fifo_tokens: 3,
+                qos: QosTier::Default,
+                fifo_tokens: 5,
                 ..
             }]
         ));
         let state = state.set_holder_child_pid(3, 9999);
+
+        // Pressure escalation to Pressured live-throttles running backfill to Background QoS!
+        let mut serious = snap;
+        serious.timestamp_ms = 1_500;
+        serious.thermal_state = ThermalState::Serious;
+        let ctrl_press = step(&ctrl, &serious, &topo, &cfg);
+        let budget_press =
+            compute_budget(&topo, &ctrl_press, &cfg, &CapOverride::default(), 2, None);
+        assert_eq!(budget_press.backfill_qos, QosTier::Background);
+        let (state, ev_throttled) = state.on_budget_update(Some(&budget), &budget_press);
+        assert!(ev_throttled.iter().any(|e| matches!(
+            e,
+            GateEvent::SetBackgroundQos {
+                id: 3,
+                pid: 3003,
+                child_pid: Some(9999),
+                background: true,
+            }
+        )));
+
+        // Relaxing back to Normal clears Background QoS on the running backfill job live!
+        let (state, ev_relaxed) = state.on_budget_update(Some(&budget_press), &budget);
+        assert!(ev_relaxed.iter().any(|e| matches!(
+            e,
+            GateEvent::SetBackgroundQos {
+                id: 3,
+                pid: 3003,
+                child_pid: Some(9999),
+                background: false,
+            }
+        )));
 
         // When primary (job 1) exits, running backfill (job 3) promotes live to Primary!
         let (state, ev_rel) = state.release(1, &budget);
@@ -3605,7 +3885,7 @@ mod tests {
                 id: 3,
                 pid: 3003,
                 child_pid: Some(9999),
-                qos: QosTier::Utility,
+                qos: QosTier::Default,
                 fifo_tokens: 9,
             }
         )));
@@ -3623,5 +3903,234 @@ mod tests {
         let budget_elev = compute_budget(&topo, &ctrl_elev, &cfg, &CapOverride::default(), 1, None);
         assert_eq!(budget_elev.backfill_slot_limit, 0);
         assert_eq!(budget_elev.backfill_fifo_tokens, 1);
+    }
+
+    #[test]
+    fn aging_never_promotes_batch_or_normal_above_interactive() {
+        let budget_one = ResourceBudget {
+            heavy_slot_limit: 1,
+            primary_slot_limit: 1,
+            backfill_slot_limit: 0,
+            jobserver_token_target: 6,
+            primary_fifo_tokens: 5,
+            backfill_fifo_tokens: 1,
+            recommended_qos: QosTier::Default,
+            backfill_qos: QosTier::Default,
+            admission_block_reason: None,
+            backfill_block_reason: None,
+        };
+        let policy = PriorityPolicyConfig {
+            aging_enabled: true,
+            aging_interval_ms: 60_000,
+            max_aging_promotions: 3,
+        };
+
+        let mut state = GateState::new();
+        let (next, _) = state.enqueue_with_priority(
+            QueuedRequest {
+                id: 1,
+                pid: 1001,
+                command: "wedged-primary".to_string(),
+                enqueued_at_ms: 1_000,
+                priority_class: PriorityClass::Normal,
+                task_epoch_ms: 1_000,
+                allow_backfill: false,
+            },
+            &budget_one,
+            1_000,
+            &policy,
+        );
+        state = next;
+
+        // 55 bulk `.direnv` jobs queued at t=2_000.
+        for i in 0..55u64 {
+            let (next, _) = state.enqueue_with_priority(
+                QueuedRequest {
+                    id: 10 + i,
+                    pid: 2000 + i as u32,
+                    command: format!("nix build --out-link /repo-{i}/.direnv/profile"),
+                    enqueued_at_ms: 2_000 + i,
+                    priority_class: PriorityClass::Batch,
+                    task_epoch_ms: 2_000 + i,
+                    allow_backfill: false,
+                },
+                &budget_one,
+                2_000 + i,
+                &policy,
+            );
+            state = next;
+        }
+
+        // Two hours later, an interactive PR check arrives.
+        let two_hours_later = 2 * 3_600 * 1_000;
+        let (state, events) = state.enqueue_with_priority(
+            QueuedRequest {
+                id: 999,
+                pid: 9999,
+                command: "nix flake check".to_string(),
+                enqueued_at_ms: two_hours_later,
+                priority_class: PriorityClass::Interactive,
+                task_epoch_ms: two_hours_later,
+                allow_backfill: false,
+            },
+            &budget_one,
+            two_hours_later,
+            &policy,
+        );
+
+        // Interactive job jumps straight to position 1 ahead of all 55 aged bulk jobs,
+        // and the NotifyQueued event exposes the wedged primary holder and elapsed runtime.
+        assert_eq!(state.queue[0].id, 999);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            GateEvent::NotifyQueued {
+                id: 999,
+                position: 1,
+                queue_len: 56,
+                priority_class: PriorityClass::Interactive,
+                holders,
+                ..
+            } if holders.len() == 1
+                && holders[0].command == "wedged-primary"
+                && holders[0].elapsed_ms == two_hours_later - 1_000
+        )));
+
+        // Releasing the wedged primary immediately grants the interactive PR check.
+        let (state, rel_events) =
+            state.release_with_priority(1, &budget_one, two_hours_later + 1_000, &policy);
+        assert!(rel_events.iter().any(|e| matches!(
+            e,
+            GateEvent::Grant {
+                id: 999,
+                role: SlotRole::Primary,
+                ..
+            }
+        )));
+        assert_eq!(state.active_holders[0].id, 999);
+    }
+
+    #[test]
+    fn median_eta_tracks_recent_completions_and_resists_outliers() {
+        let budget_one = ResourceBudget {
+            heavy_slot_limit: 1,
+            primary_slot_limit: 1,
+            backfill_slot_limit: 0,
+            jobserver_token_target: 6,
+            primary_fifo_tokens: 5,
+            backfill_fifo_tokens: 1,
+            recommended_qos: QosTier::Default,
+            backfill_qos: QosTier::Default,
+            admission_block_reason: None,
+            backfill_block_reason: None,
+        };
+        let policy = PriorityPolicyConfig::default();
+        let mut state = GateState::new();
+
+        // Complete 3 jobs: 30s, 30s, and a 2h outlier -> median stays 30s!
+        for (id, start, dur) in [
+            (1u64, 1_000u64, 30_000u64),
+            (2, 40_000, 30_000),
+            (3, 80_000, 7_200_000),
+        ] {
+            let (s, _) = state.enqueue_with_priority(
+                QueuedRequest {
+                    id,
+                    pid: id as u32,
+                    command: format!("done-{id}"),
+                    enqueued_at_ms: start,
+                    priority_class: PriorityClass::Normal,
+                    task_epoch_ms: start,
+                    allow_backfill: false,
+                },
+                &budget_one,
+                start,
+                &policy,
+            );
+            let (s, _) = s.release_with_priority(id, &budget_one, start + dur, &policy);
+            state = s;
+        }
+        assert_eq!(state.median_slot_duration_ms(), Some(30_000));
+
+        // Holder starts at t=8_000_000; 10s later, waiter 1 and waiter 2 arrive.
+        let base = 8_000_000;
+        let (state, _) = state.enqueue_with_priority(
+            QueuedRequest {
+                id: 10,
+                pid: 10,
+                command: "active-job".to_string(),
+                enqueued_at_ms: base,
+                priority_class: PriorityClass::Normal,
+                task_epoch_ms: base,
+                allow_backfill: false,
+            },
+            &budget_one,
+            base,
+            &policy,
+        );
+        let (state, ev1) = state.enqueue_with_priority(
+            QueuedRequest {
+                id: 11,
+                pid: 11,
+                command: "waiter-1".to_string(),
+                enqueued_at_ms: base + 10_000,
+                priority_class: PriorityClass::Normal,
+                task_epoch_ms: base + 10_000,
+                allow_backfill: false,
+            },
+            &budget_one,
+            base + 10_000,
+            &policy,
+        );
+        // Active holder has 20s remaining out of 30s median -> waiter 1 ETA = 20s.
+        assert!(ev1.iter().any(|e| matches!(
+            e,
+            GateEvent::NotifyQueued {
+                id: 11,
+                estimated_wait_ms: Some(20_000),
+                ..
+            }
+        )));
+
+        let (_state, ev2) = state.enqueue_with_priority(
+            QueuedRequest {
+                id: 12,
+                pid: 12,
+                command: "waiter-2".to_string(),
+                enqueued_at_ms: base + 10_000,
+                priority_class: PriorityClass::Normal,
+                task_epoch_ms: base + 10_000,
+                allow_backfill: false,
+            },
+            &budget_one,
+            base + 10_000,
+            &policy,
+        );
+        // Waiter 2 waits for active holder (20s) + waiter 1 (30s) = 50s.
+        assert!(ev2.iter().any(|e| matches!(
+            e,
+            GateEvent::NotifyQueued {
+                id: 12,
+                estimated_wait_ms: Some(50_000),
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn priority_class_parses_bulk_and_low_aliases() {
+        assert_eq!(
+            "bulk".parse::<PriorityClass>().unwrap(),
+            PriorityClass::Batch
+        );
+        assert_eq!(
+            "low".parse::<PriorityClass>().unwrap(),
+            PriorityClass::Batch
+        );
+        assert_eq!(
+            "heavy".parse::<PriorityClass>().unwrap(),
+            PriorityClass::Normal
+        );
+        let parsed: PriorityClass = serde_json::from_str("\"bulk\"").unwrap();
+        assert_eq!(parsed, PriorityClass::Batch);
     }
 }
