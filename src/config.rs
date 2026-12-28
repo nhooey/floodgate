@@ -349,6 +349,14 @@ pub struct StateBudget {
     pub qos: QosTier,
 }
 
+fn default_default_qos() -> QosTier {
+    QosTier::Default
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 fn default_background_qos() -> QosTier {
     QosTier::Background
 }
@@ -399,13 +407,13 @@ impl Default for BudgetSection {
                 heavy_slots: 2,
                 jobserver_fraction: Some(1.0),
                 jobserver_tokens: None,
-                qos: QosTier::Utility,
+                qos: QosTier::Default,
             },
             elevated: StateBudget {
                 heavy_slots: 1,
                 jobserver_fraction: Some(0.5),
                 jobserver_tokens: None,
-                qos: QosTier::Background,
+                qos: QosTier::Utility,
             },
             pressured: StateBudget {
                 heavy_slots: 0,
@@ -461,7 +469,7 @@ fn default_aging_enabled() -> bool {
 }
 
 fn default_aging_interval() -> Duration {
-    Duration::from_secs(120)
+    Duration::from_secs(10 * 60)
 }
 
 fn default_max_aging_promotions() -> u8 {
@@ -570,6 +578,8 @@ pub struct BackfillSection {
         alias = "min-swap-headroom-gib"
     )]
     pub min_swap_headroom_gib: f64,
+    #[serde(default = "default_default_qos")]
+    pub qos: QosTier,
 }
 
 impl Default for BackfillSection {
@@ -581,6 +591,7 @@ impl Default for BackfillSection {
             cpu_dwell: default_cpu_dwell(),
             min_available_memory_pct: default_min_available_memory_pct(),
             min_swap_headroom_gib: default_min_swap_headroom_gib(),
+            qos: default_default_qos(),
         }
     }
 }
@@ -663,6 +674,47 @@ impl RoleArgsConfig {
     }
 }
 
+/// Conditional priority-class override rule for a shimmed tool.
+///
+/// A rule matches when all specified predicates match (logical AND across fields, logical OR
+/// within each list field). The first matching rule selects `class`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShimClassRule {
+    /// Priority class assigned when this rule matches (`interactive`, `normal`, `batch`/`bulk`, `idle`).
+    pub class: PriorityClass,
+
+    /// Optional subcommand patterns that must match (any pattern satisfies).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subcommands: Vec<SubcommandPattern>,
+
+    /// Optional substrings that must appear in at least one argument before `--`.
+    #[serde(default, alias = "args-contain", skip_serializing_if = "Vec::is_empty")]
+    pub args_contain: Vec<String>,
+
+    /// Optional ancestor process names (normalized basename) where any match satisfies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestors: Vec<String>,
+
+    /// Optional environment variable names that must be set and non-empty (any match satisfies).
+    #[serde(default, alias = "env-present", skip_serializing_if = "Vec::is_empty")]
+    pub env_present: Vec<String>,
+
+    /// Optional interactive terminal requirement (`true` requires TTY, `false` requires non-TTY).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tty: Option<bool>,
+}
+
+impl ShimClassRule {
+    pub fn has_predicate(&self) -> bool {
+        !self.subcommands.is_empty()
+            || !self.args_contain.is_empty()
+            || !self.ancestors.is_empty()
+            || !self.env_present.is_empty()
+            || self.tty.is_some()
+    }
+}
+
 /// Configuration for a single tool shimmed via `resource-gate`'s multi-call `argv[0]` dispatcher.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -671,7 +723,35 @@ pub struct ShimToolConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subcommands: Vec<SubcommandPattern>,
 
-    /// When true, gate every invocation of this tool regardless of arguments.
+    /// Subcommand sequences that bypass gating immediately (overrides `subcommands` and `match_all`).
+    #[serde(
+        default,
+        alias = "passthrough-subcommands",
+        alias = "exclude_subcommands",
+        alias = "exclude-subcommands",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub passthrough_subcommands: Vec<SubcommandPattern>,
+
+    /// Flags (before `--`) that bypass gating immediately (e.g. `"--dry-run"`).
+    #[serde(
+        default,
+        alias = "passthrough-flags",
+        alias = "exclude_flags",
+        alias = "exclude-flags",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub passthrough_flags: Vec<String>,
+
+    /// Apply built-in lightweight passthrough rules for known tools such as `nix` (default: true).
+    #[serde(
+        default = "default_true",
+        alias = "builtin-passthrough",
+        skip_serializing_if = "is_true"
+    )]
+    pub builtin_passthrough: bool,
+
+    /// When true, gate every invocation of this tool regardless of arguments (except passthroughs).
     #[serde(default, alias = "match-all")]
     pub match_all: bool,
 
@@ -688,9 +768,22 @@ pub struct ShimToolConfig {
     #[serde(default = "default_true", alias = "skip-plus-prefix")]
     pub skip_plus_prefix: bool,
 
-    /// Default priority class when `RESOURCE_GATE_CLASS` is not set in the environment.
+    /// Default priority class when `RESOURCE_GATE_CLASS` is not set and no class rule matches.
     #[serde(default)]
     pub class: PriorityClass,
+
+    /// Ordered priority-class override rules evaluated before built-in rules and `class`.
+    #[serde(default, alias = "class-rules", skip_serializing_if = "Vec::is_empty")]
+    pub class_rules: Vec<ShimClassRule>,
+
+    /// Apply built-in bulk/interactive priority rules (demote `.direnv` / `direnv` builds to
+    /// `batch` and promote interactive TTY invocations to `interactive`; default: true).
+    #[serde(
+        default = "default_true",
+        alias = "builtin-class-rules",
+        skip_serializing_if = "is_true"
+    )]
+    pub builtin_class_rules: bool,
 
     /// Whether this tool is eligible for backfill admission (default: true).
     #[serde(default = "default_true", alias = "allow-backfill")]
@@ -721,10 +814,15 @@ impl Default for ShimToolConfig {
     fn default() -> Self {
         Self {
             subcommands: Vec::new(),
+            passthrough_subcommands: Vec::new(),
+            passthrough_flags: Vec::new(),
+            builtin_passthrough: true,
             match_all: false,
             value_flags: BTreeMap::new(),
             skip_plus_prefix: true,
             class: PriorityClass::Normal,
+            class_rules: Vec::new(),
+            builtin_class_rules: true,
             allow_backfill: true,
             inject_jobserver: false,
             env_by_role: RoleEnvConfig::default(),
@@ -1052,6 +1150,7 @@ impl Config {
                 cpu_dwell_ms: self.backfill.cpu_dwell.as_millis() as u64,
                 min_available_memory_pct: self.backfill.min_available_memory_pct,
                 min_swap_headroom_gib: self.backfill.min_swap_headroom_gib,
+                qos: self.backfill.qos,
             },
         }
     }
@@ -1153,6 +1252,55 @@ fn validate_shims(shims: &BTreeMap<String, ShimToolConfig>) -> Result<(), Config
             if tokens.is_empty() || tokens.iter().any(|t| t.is_empty()) {
                 return Err(ConfigError::Validation(format!(
                     "shims.{tool}.subcommands[{idx}]: pattern must contain only non-empty tokens"
+                )));
+            }
+        }
+        for (idx, pat) in rule.passthrough_subcommands.iter().enumerate() {
+            let tokens = pat.tokens();
+            if tokens.is_empty() || tokens.iter().any(|t| t.is_empty()) {
+                return Err(ConfigError::Validation(format!(
+                    "shims.{tool}.passthrough_subcommands[{idx}]: pattern must contain only non-empty tokens"
+                )));
+            }
+        }
+        for (idx, flag) in rule.passthrough_flags.iter().enumerate() {
+            if flag.is_empty() || !flag.starts_with('-') {
+                return Err(ConfigError::Validation(format!(
+                    "shims.{tool}.passthrough_flags[{idx}]: flag '{flag}' must start with '-'"
+                )));
+            }
+        }
+        for (idx, class_rule) in rule.class_rules.iter().enumerate() {
+            if !class_rule.has_predicate() {
+                return Err(ConfigError::Validation(format!(
+                    "shims.{tool}.class_rules[{idx}]: rule must specify at least one predicate (subcommands, args_contain, ancestors, env_present, or tty)"
+                )));
+            }
+            for (p_idx, pat) in class_rule.subcommands.iter().enumerate() {
+                let tokens = pat.tokens();
+                if tokens.is_empty() || tokens.iter().any(|t| t.is_empty()) {
+                    return Err(ConfigError::Validation(format!(
+                        "shims.{tool}.class_rules[{idx}].subcommands[{p_idx}]: pattern must contain only non-empty tokens"
+                    )));
+                }
+            }
+            if class_rule.args_contain.iter().any(String::is_empty) {
+                return Err(ConfigError::Validation(format!(
+                    "shims.{tool}.class_rules[{idx}].args_contain: substrings must be non-empty"
+                )));
+            }
+            if class_rule.ancestors.iter().any(String::is_empty) {
+                return Err(ConfigError::Validation(format!(
+                    "shims.{tool}.class_rules[{idx}].ancestors: process names must be non-empty"
+                )));
+            }
+            if class_rule
+                .env_present
+                .iter()
+                .any(|k| k.is_empty() || k.contains('=') || k.contains('\0'))
+            {
+                return Err(ConfigError::Validation(format!(
+                    "shims.{tool}.class_rules[{idx}].env_present: invalid environment variable name"
                 )));
             }
         }
@@ -1468,9 +1616,37 @@ priority:
             ),
         ] {
             assert!(
-                Config::from_yaml_str(raw).is_err(),
+                matches!(Config::from_yaml_str(raw), Err(ConfigError::Validation(_))),
                 "expected invalid fixture {name} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn config_validates_passthrough_class_rules_and_backfill_qos() {
+        let yaml = include_str!("../tests/fixtures/config/shims-priority-and-passthrough.yaml");
+        let cfg = Config::from_yaml_str(yaml).expect("valid priority/passthrough YAML should load");
+        assert_eq!(cfg.budget.normal.qos, QosTier::Default);
+        assert_eq!(cfg.budget.elevated.qos, QosTier::Utility);
+        assert_eq!(cfg.backfill.qos, QosTier::Default);
+        let nix_rule = &cfg.shims["nix"];
+        assert_eq!(nix_rule.passthrough_flags, vec!["--dry-run"]);
+        assert_eq!(nix_rule.passthrough_subcommands.len(), 2);
+        assert_eq!(nix_rule.class_rules.len(), 2);
+        assert_eq!(nix_rule.class_rules[0].class, PriorityClass::Batch);
+        assert_eq!(nix_rule.class_rules[1].class, PriorityClass::Interactive);
+
+        // Round-trip through YAML.
+        let serialized = cfg.to_yaml_string().unwrap();
+        let reparsed = Config::from_yaml_str(&serialized).unwrap();
+        assert_eq!(reparsed, cfg);
+
+        // Reject invalid passthrough flag (missing leading '-') and empty class_rule predicate.
+        let bad_flag = "shims:\n  nix:\n    match_all: true\n    passthrough_flags: [dry-run]\n";
+        assert!(Config::from_yaml_str(bad_flag).is_err());
+
+        let empty_class_rule =
+            "shims:\n  nix:\n    match_all: true\n    class_rules:\n      - class: bulk\n";
+        assert!(Config::from_yaml_str(empty_class_rule).is_err());
     }
 }

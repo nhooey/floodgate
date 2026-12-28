@@ -1,7 +1,9 @@
-use crate::support::{FakeTelemetry, start_test_daemon};
+use crate::support::{FakeTelemetry, TestClient, start_test_daemon, wait_for_status};
+use resource_gate::core::PriorityClass;
+use resource_gate::protocol::ServerMessage;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use tempfile::TempDir;
 
 #[test]
@@ -260,6 +262,176 @@ fn shim_gated_execution_acquires_slot_expands_slots_and_injects_jobserver() {
     assert!(
         symlink_stdout.contains("args=build --extra=10"),
         "stdout: {symlink_stdout}"
+    );
+
+    handle.stop().unwrap();
+}
+
+#[test]
+fn nix_shim_exempts_lightweight_commands_and_demotes_direnv_builds_to_bulk() {
+    let tmp = TempDir::new().unwrap();
+    let tel = FakeTelemetry::nominal();
+    let (paths, handle) = start_test_daemon(&tmp, tel, 1);
+
+    let shim_dir = tmp.path().join("shims");
+    let real_dir = tmp.path().join("real");
+    fs::create_dir_all(&shim_dir).unwrap();
+    fs::create_dir_all(&real_dir).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_resource-gate");
+    let nix_shim = shim_dir.join("nix");
+    symlink(bin, &nix_shim).unwrap();
+
+    let real_nix = real_dir.join("nix");
+    fs::write(&real_nix, include_str!("../fixtures/shims/faketool.sh")).unwrap();
+    fs::set_permissions(&real_nix, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg_path = tmp.path().join("config.yaml");
+    let cfg_yaml = include_str!("../fixtures/config/shims-nix-lightweight.yaml")
+        .replace("__SHIM_DIR__", &shim_dir.display().to_string());
+    fs::write(&cfg_path, cfg_yaml).unwrap();
+
+    let path_env = std::env::join_paths([&shim_dir, &real_dir]).unwrap();
+
+    // Hold the single heavy slot with a long-running primary build.
+    let mut primary = TestClient::connect_and_acquire(&paths.socket_path, "wedged-devenv-build");
+    assert!(matches!(primary.next_msg(), ServerMessage::Granted { .. }));
+
+    // 1. Lightweight Nix commands pass through immediately without waiting on the full slot!
+    for lightweight in [
+        &["develop", "--command", "bb", "check"][..],
+        &["develop", ".#analysis", "-c", "git", "perf", "push"],
+        &["eval", ".#packages.aarch64-darwin.default.name"],
+        &["fmt"],
+        &["build", "--dry-run", ".#default"],
+        &["flake", "check", "--dry-run"],
+    ] {
+        let out = Command::new(bin)
+            .env("PATH", &path_env)
+            .env_remove("RESOURCE_GATE_ACTIVE")
+            .env_remove("RESOURCE_GATE_DISABLE")
+            .env_remove("RESOURCE_GATE_CLASS")
+            .args([
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--socket",
+                paths.socket_path.to_str().unwrap(),
+                "--status-file",
+                paths.status_file.to_str().unwrap(),
+                "--jobserver-fifo",
+                paths.jobserver_fifo.to_str().unwrap(),
+                "shim",
+                "nix",
+                "--",
+            ])
+            .args(lightweight)
+            .output()
+            .expect("run lightweight nix shim");
+        assert!(
+            out.status.success(),
+            "lightweight `nix {}` failed: {}",
+            lightweight.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "expected zero queue waits for `nix {}`, got stderr: {}",
+            lightweight.join(" "),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("active=unset"),
+            "expected direct passthrough without RESOURCE_GATE_ACTIVE, got: {stdout}"
+        );
+    }
+
+    // 2. Bulk `.direnv` build queues as `batch` while an interactive PR check jumps to pos 1
+    // and reports the active holder on stderr!
+    let direnv_child = Command::new(bin)
+        .env("PATH", &path_env)
+        .env_remove("RESOURCE_GATE_ACTIVE")
+        .env_remove("RESOURCE_GATE_DISABLE")
+        .env_remove("RESOURCE_GATE_CLASS")
+        .env("RESOURCE_GATE_NO_TASKPOLICY", "1")
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--socket",
+            paths.socket_path.to_str().unwrap(),
+            "--status-file",
+            paths.status_file.to_str().unwrap(),
+            "--jobserver-fifo",
+            paths.jobserver_fifo.to_str().unwrap(),
+            "shim",
+            "nix",
+            "--",
+            "build",
+            "--out-link",
+            "/tmp/repo/.direnv/flake-profile-1",
+            ".#devShells",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn direnv nix build");
+
+    wait_for_status(&handle, &paths, |s| {
+        s.heavy_slots.queue.len() == 1
+            && s.heavy_slots.queue[0].priority_class == PriorityClass::Batch
+    });
+
+    let pr_check = Command::new(bin)
+        .env("PATH", &path_env)
+        .env_remove("RESOURCE_GATE_ACTIVE")
+        .env_remove("RESOURCE_GATE_DISABLE")
+        .env("RESOURCE_GATE_CLASS", "interactive")
+        .env("RESOURCE_GATE_NO_TASKPOLICY", "1")
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--socket",
+            paths.socket_path.to_str().unwrap(),
+            "--status-file",
+            paths.status_file.to_str().unwrap(),
+            "--jobserver-fifo",
+            paths.jobserver_fifo.to_str().unwrap(),
+            "shim",
+            "nix",
+            "--",
+            "flake",
+            "check",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn interactive flake check");
+
+    // Interactive PR check jumps ahead of the queued `.direnv` Batch build!
+    let snap = wait_for_status(&handle, &paths, |s| s.heavy_slots.queue.len() == 2);
+    assert_eq!(
+        snap.heavy_slots.queue[0].priority_class,
+        PriorityClass::Interactive
+    );
+    assert!(snap.heavy_slots.queue[0].command.contains("flake check"));
+    assert_eq!(
+        snap.heavy_slots.queue[1].priority_class,
+        PriorityClass::Batch
+    );
+    assert!(snap.heavy_slots.queue[1].command.contains(".direnv/"));
+
+    // Release primary -> both finish, and stderr of interactive PR check named the active holder!
+    drop(primary);
+    let pr_out = pr_check.wait_with_output().expect("wait pr check");
+    let direnv_out = direnv_child.wait_with_output().expect("wait direnv child");
+    assert!(pr_out.status.success());
+    assert!(direnv_out.status.success());
+
+    let pr_stderr = String::from_utf8_lossy(&pr_out.stderr);
+    assert!(
+        pr_stderr.contains("class interactive")
+            && pr_stderr.contains("held by: wedged-devenv-build"),
+        "expected interactive class and active holder visibility in stderr, got: {pr_stderr}"
     );
 
     handle.stop().unwrap();

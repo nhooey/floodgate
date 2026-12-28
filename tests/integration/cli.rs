@@ -1,8 +1,8 @@
 use crate::support::{
-    FakeTelemetry, fast_test_policy, start_test_daemon, test_paths, wait_for_status,
+    FakeTelemetry, fast_test_policy, start_test_daemon_with_policy, test_paths, wait_for_status,
 };
 use resource_gate::client::{DaemonStatusRead, format_status, read_status};
-use resource_gate::core::ThermalState;
+use resource_gate::core::{QosTier, ThermalState};
 use resource_gate::daemon::{DaemonConfig, spawn_daemon};
 use resource_gate::paths::GatePaths;
 use std::fs;
@@ -234,9 +234,55 @@ fn status_distinguishes_permission_denied_from_offline() {
 fn taskpolicy_background_eperm_falls_back_gracefully() {
     let tmp = TempDir::new().unwrap();
     let tel = FakeTelemetry::nominal();
-    // Elevated pressure uses Background QoS by default.
+    // Explicitly configure Elevated to Background QoS so we test `-b` -> `-c utility` -> direct
+    // fallback, and verify Normal pressure (`Default` QoS) skips `taskpolicy` completely.
+    let mut policy = fast_test_policy(1);
+    policy.budget.elevated.qos = QosTier::Background;
+    let (paths, handle) =
+        start_test_daemon_with_policy(&tmp, tel.clone(), policy, Duration::from_millis(25));
+
+    // Mock taskpolicy: reject BOTH `-b` and `-c utility` with exit 70.
+    let mock_tp_deny_all = tmp.path().join("mock-taskpolicy-deny-all.sh");
+    fs::write(
+        &mock_tp_deny_all,
+        include_str!("../fixtures/shims/mock-taskpolicy-deny-all.sh"),
+    )
+    .unwrap();
+    fs::set_permissions(&mock_tp_deny_all, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Under Normal pressure (`QosTier::Default`), taskpolicy is not invoked at all (no warnings).
+    let bin = env!("CARGO_BIN_EXE_resource-gate");
+    let out_normal = Command::new(bin)
+        .env("RESOURCE_GATE_TASKPOLICY_BIN", &mock_tp_deny_all)
+        .env_remove("RESOURCE_GATE_ACTIVE")
+        .env_remove("RESOURCE_GATE_NO_TASKPOLICY")
+        .args([
+            "--socket",
+            paths.socket_path.to_str().unwrap(),
+            "run",
+            "--",
+            "/bin/sh",
+            "-c",
+            "echo ok-default",
+        ])
+        .output()
+        .expect("run under Normal pressure without taskpolicy");
+    assert!(out_normal.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out_normal.stdout).trim(),
+        "ok-default"
+    );
+    assert!(
+        out_normal.stderr.is_empty(),
+        "expected no taskpolicy warnings under Default QoS, got: {}",
+        String::from_utf8_lossy(&out_normal.stderr)
+    );
+
+    // Switch to Elevated (`Background` QoS) to exercise `-b` -> `-c utility` -> direct fallbacks.
     tel.set_thermal(ThermalState::Fair);
-    let (paths, handle) = start_test_daemon(&tmp, tel, 1);
+    wait_for_status(&handle, &paths, |s| {
+        s.recommended_qos == QosTier::Background
+    });
 
     // Mock taskpolicy: reject `-b` with exit 70 (simulating sandbox-exec EPERM), allow `-c utility`.
     let mock_tp_utility = tmp.path().join("mock-taskpolicy-utility.sh");
@@ -247,7 +293,6 @@ fn taskpolicy_background_eperm_falls_back_gracefully() {
     .unwrap();
     fs::set_permissions(&mock_tp_utility, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_resource-gate");
     let out = Command::new(bin)
         .env("RESOURCE_GATE_TASKPOLICY_BIN", &mock_tp_utility)
         .env_remove("RESOURCE_GATE_ACTIVE")
@@ -274,15 +319,6 @@ fn taskpolicy_background_eperm_falls_back_gracefully() {
         "expected fallback warning, got: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-
-    // Mock taskpolicy: reject BOTH `-b` and `-c utility` with exit 70 -> direct exec fallback.
-    let mock_tp_deny_all = tmp.path().join("mock-taskpolicy-deny-all.sh");
-    fs::write(
-        &mock_tp_deny_all,
-        include_str!("../fixtures/shims/mock-taskpolicy-deny-all.sh"),
-    )
-    .unwrap();
-    fs::set_permissions(&mock_tp_deny_all, fs::Permissions::from_mode(0o755)).unwrap();
 
     let out_direct = Command::new(bin)
         .env("RESOURCE_GATE_TASKPOLICY_BIN", &mock_tp_deny_all)

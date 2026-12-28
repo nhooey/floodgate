@@ -48,6 +48,7 @@ enum CliRunClass {
     Interactive,
     #[value(alias = "heavy")]
     Normal,
+    #[value(alias = "bulk", alias = "low")]
     Batch,
     Idle,
 }
@@ -94,7 +95,7 @@ enum Commands {
 
     /// Acquire an admission slot and run a command with priority scheduling and QoS wrapping.
     Run {
-        /// Priority class: `interactive`, `normal` (default, alias `heavy`), `batch`, or `idle`.
+        /// Priority class: `interactive`, `normal` (default, alias `heavy`), `batch` (aliases `bulk`, `low`), or `idle`.
         #[arg(
             long,
             value_enum,
@@ -613,6 +614,8 @@ mod tests {
             ("normal", CliRunClass::Normal),
             ("heavy", CliRunClass::Normal),
             ("batch", CliRunClass::Batch),
+            ("bulk", CliRunClass::Batch),
+            ("low", CliRunClass::Batch),
             ("idle", CliRunClass::Idle),
         ] {
             let parsed = Cli::try_parse_from([

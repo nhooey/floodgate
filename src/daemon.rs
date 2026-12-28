@@ -1,7 +1,7 @@
 use crate::core::{
     CapOverride, ControllerState, GateEvent, GateState, IdleAdmissionRequest, PolicyConfig,
-    PriorityClass, QueuedRequest, ResourceBudget, SlotRole, TelemetrySnapshot, compute_budget,
-    step,
+    PriorityClass, QosTier, QueuedRequest, ResourceBudget, SlotRole, TelemetrySnapshot,
+    compute_budget, step,
 };
 use crate::idle::{IdleTelemetry, IdleTelemetrySnapshot, NativeIdleTelemetry};
 use crate::jobserver::FifoJobserver;
@@ -429,11 +429,11 @@ fn run_daemon_inner(
                 child_pid,
             } => {
                 state = state.set_holder_child_pid(client_id, child_pid);
-                if state
-                    .active_holders
-                    .iter()
-                    .any(|h| h.id == client_id && h.role == SlotRole::Backfill)
-                {
+                if state.active_holders.iter().any(|h| {
+                    h.id == client_id
+                        && h.role == SlotRole::Backfill
+                        && h.qos == QosTier::Background
+                }) {
                     let _ = process_tree.apply_background_qos(child_pid);
                 }
                 (Vec::new(), None)
@@ -491,9 +491,11 @@ fn run_daemon_inner(
                         fifo_tokens: Some(fifo_tokens),
                     },
                     Ok(GateEvent::NotifyQueued { reason, .. }) => ServerMessage::Denied { reason },
-                    Ok(GateEvent::Promote { .. }) => ServerMessage::Denied {
-                        reason: "unexpected promotion for idle lease".to_string(),
-                    },
+                    Ok(GateEvent::Promote { .. } | GateEvent::SetBackgroundQos { .. }) => {
+                        ServerMessage::Denied {
+                            reason: "unexpected promotion for idle lease".to_string(),
+                        }
+                    }
                     Err(denial) => ServerMessage::Denied {
                         reason: denial.to_string(),
                     },
@@ -608,7 +610,7 @@ fn run_daemon_inner(
                 let _ = jobserver.resize(budget.jobserver_token_target);
                 resize_active_slot_fifos(&mut slot_fifos, &state, &budget);
                 for holder in &state.active_holders {
-                    if holder.role == SlotRole::Backfill {
+                    if holder.role == SlotRole::Backfill && holder.qos == QosTier::Background {
                         let root = holder.child_pid.unwrap_or(holder.pid);
                         let _ = process_tree.apply_background_qos(root);
                     }
@@ -627,6 +629,7 @@ fn run_daemon_inner(
                 GateEvent::Grant {
                     id,
                     role,
+                    qos,
                     fifo_tokens,
                     ..
                 } => {
@@ -637,7 +640,7 @@ fn run_daemon_inner(
                         state = state.set_holder_fifo_path(*id, fifo_str.clone());
                         granted_fifos.insert(*id, fifo_str);
                     }
-                    if *role == SlotRole::Backfill {
+                    if *role == SlotRole::Backfill && *qos == QosTier::Background {
                         if let Some(holder) = state.active_holders.iter().find(|h| h.id == *id) {
                             let _ = process_tree.apply_background_qos(holder.pid);
                         }
@@ -647,15 +650,35 @@ fn run_daemon_inner(
                     id,
                     pid,
                     child_pid,
+                    qos,
                     fifo_tokens,
-                    ..
                 } => {
                     if let Some(fifo) = slot_fifos.get_mut(id) {
                         let _ = fifo.resize(*fifo_tokens);
                     }
-                    let _ = process_tree.clear_background_qos(*pid);
-                    if let Some(cpid) = child_pid {
-                        let _ = process_tree.clear_background_qos(*cpid);
+                    if *qos != QosTier::Background {
+                        let _ = process_tree.clear_background_qos(*pid);
+                        if let Some(cpid) = child_pid {
+                            let _ = process_tree.clear_background_qos(*cpid);
+                        }
+                    }
+                }
+                GateEvent::SetBackgroundQos {
+                    pid,
+                    child_pid,
+                    background,
+                    ..
+                } => {
+                    if *background {
+                        let _ = process_tree.apply_background_qos(*pid);
+                        if let Some(cpid) = child_pid {
+                            let _ = process_tree.apply_background_qos(*cpid);
+                        }
+                    } else {
+                        let _ = process_tree.clear_background_qos(*pid);
+                        if let Some(cpid) = child_pid {
+                            let _ = process_tree.clear_background_qos(*cpid);
+                        }
                     }
                 }
                 GateEvent::NotifyQueued { .. } => {}
@@ -736,22 +759,30 @@ fn dispatch_events(
                     });
                 }
             }
-            GateEvent::Promote { .. } => {}
+            GateEvent::Promote { .. } | GateEvent::SetBackgroundQos { .. } => {}
             GateEvent::NotifyQueued {
                 id,
                 position,
+                queue_len,
+                priority_class,
                 active_slots,
                 slot_limit,
                 reason,
+                holders,
+                estimated_wait_ms,
             } => {
                 if let Some(tx) = clients.get(&id) {
                     let _ = tx.send(ServerMessage::Queued {
                         position,
+                        queue_len,
+                        priority_class,
                         active_slots,
                         slot_limit,
                         reason,
                         memory_pressure: telemetry.memory_pressure,
                         thermal_state: telemetry.thermal_state,
+                        holders,
+                        estimated_wait_ms,
                     });
                 }
             }
@@ -967,6 +998,7 @@ fn build_status_snapshot(
             backfill_blocked_reason: budget.backfill_block_reason.clone(),
             queued: state.queue.len(),
             cap_override: state.cap_override.heavy_slots,
+            estimated_slot_duration_ms: state.median_slot_duration_ms(),
             holders: state.active_holders.clone(),
             queue: state.queue.clone(),
         },

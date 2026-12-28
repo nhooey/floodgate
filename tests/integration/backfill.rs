@@ -81,7 +81,8 @@ fn per_slot_fifos_backfill_hysteresis_and_live_promotion() {
     )
     .expect("daemon should start");
 
-    // 1. Primary job acquires primary slot with 9 FIFO tokens (12 cores - 2 reserve - 1 implicit).
+    // 1. Primary job acquires primary slot with Default QoS and 9 FIFO tokens
+    // (12 cores - 2 reserve - 1 implicit).
     let mut primary = TestClient::connect_and_acquire_full(
         &paths.socket_path,
         "cargo-primary",
@@ -92,12 +93,12 @@ fn per_slot_fifos_backfill_hysteresis_and_live_promotion() {
     let primary_fifo = match primary.next_msg() {
         ServerMessage::Granted {
             role: SlotRole::Primary,
-            qos: QosTier::Utility,
+            qos: QosTier::Default,
             jobserver_fifo: Some(fifo),
             fifo_tokens: Some(9),
             ..
         } => fifo,
-        other => panic!("expected primary grant with 9 fifo tokens, got {other:?}"),
+        other => panic!("expected primary grant with Default QoS and 9 fifo tokens, got {other:?}"),
     };
     assert_eq!(count_fifo_bytes(Path::new(&primary_fifo)), 9);
 
@@ -121,7 +122,8 @@ fn per_slot_fifos_backfill_hysteresis_and_live_promotion() {
     );
     assert!(matches!(backfill.next_msg(), ServerMessage::Queued { .. }));
 
-    // 4. Drop CPU to 35% and advance 4s (> 3s dwell) -> backfill is admitted with 3 E-core tokens!
+    // 4. Drop CPU to 35% and advance 4s (> 3s dwell) -> backfill is admitted with Default QoS
+    // and 5 FIFO tokens (no E-core PRIO_DARWIN_BG pinning under Normal pressure!).
     snap.timestamp_ms = 2_000;
     snap.cpu_utilization = Some(0.35);
     let mut snap2 = snap;
@@ -131,16 +133,18 @@ fn per_slot_fifos_backfill_hysteresis_and_live_promotion() {
     let backfill_fifo = match backfill.wait_for_grant() {
         ServerMessage::Granted {
             role: SlotRole::Backfill,
-            qos: QosTier::Background,
+            qos: QosTier::Default,
             jobserver_fifo: Some(fifo),
-            fifo_tokens: Some(3),
+            fifo_tokens: Some(5),
             ..
         } => fifo,
-        other => panic!("expected backfill grant with 3 fifo tokens, got {other:?}"),
+        other => {
+            panic!("expected backfill grant with Default QoS and 5 fifo tokens, got {other:?}")
+        }
     };
-    assert_eq!(count_fifo_bytes(Path::new(&backfill_fifo)), 3);
+    assert_eq!(count_fifo_bytes(Path::new(&backfill_fifo)), 5);
 
-    // Report child PID -> daemon applies background QoS to child PID too.
+    // Report child PID -> daemon does NOT apply PRIO_DARWIN_BG while pressure is Normal.
     backfill.report_child_pid(424242);
     wait_for_status(&handle, &paths, |s| {
         s.heavy_slots
@@ -148,26 +152,33 @@ fn per_slot_fifos_backfill_hysteresis_and_live_promotion() {
             .iter()
             .any(|h| h.child_pid == Some(424242))
     });
-    assert!(recorder.applied.lock().unwrap().contains(&424242));
+    assert!(
+        !recorder.applied.lock().unwrap().contains(&424242),
+        "normal-pressure Default backfill must not pin child to PRIO_DARWIN_BG"
+    );
 
-    // 5. Pressure escalation immediately shrinks backfill's per-slot FIFO to 1 token!
-    let mut elev = snap2;
-    elev.timestamp_ms = 7_000;
-    elev.thermal_state = ThermalState::Fair; // Elevated
-    telemetry.push_script([elev]);
+    // 5. Escalation to Pressured immediately shrinks backfill's per-slot FIFO to 1 token
+    // AND applies PRIO_DARWIN_BG live!
+    let mut press = snap2;
+    press.timestamp_ms = 7_000;
+    press.thermal_state = ThermalState::Serious; // Pressured -> Background QoS
+    telemetry.push_script([press]);
     wait_for_status(&handle, &paths, |s| {
-        s.pressure.state == PressureState::Elevated
+        s.pressure.state == PressureState::Pressured
     });
     assert_eq!(count_fifo_bytes(Path::new(&backfill_fifo)), 1);
+    assert!(recorder.applied.lock().unwrap().contains(&424242));
 
-    // 6. Pressure returns to Normal, then primary exits -> backfill promotes live!
-    let mut norm = elev;
+    // 6. Pressure returns to Normal (clears PRIO_DARWIN_BG live), then primary exits ->
+    // backfill promotes live to Primary with 9 FIFO tokens!
+    let mut norm = press;
     norm.timestamp_ms = 8_000;
     norm.thermal_state = ThermalState::Nominal;
     telemetry.push_script([norm]);
     wait_for_status(&handle, &paths, |s| {
         s.pressure.state == PressureState::Normal
     });
+    assert!(recorder.cleared.lock().unwrap().contains(&424242));
 
     drop(primary);
     wait_for_status(&handle, &paths, |s| {
@@ -177,9 +188,8 @@ fn per_slot_fifos_backfill_hysteresis_and_live_promotion() {
             .any(|h| h.command == "cargo-backfill" && h.role == SlotRole::Primary)
     });
 
-    // Backfill's FIFO resized upward live to primary's 9 tokens, and clear_background_qos ran on child!
+    // Backfill's FIFO resized upward live to primary's 9 tokens!
     assert_eq!(count_fifo_bytes(Path::new(&backfill_fifo)), 9);
-    assert!(recorder.cleared.lock().unwrap().contains(&424242));
 
     // `nix-build` (`allow_backfill: false`) was NEVER admitted into backfill; it acquires primary once backfill exits.
     drop(backfill);
@@ -208,9 +218,12 @@ fn macos_live_backfill_promotion_sets_and_clears_darwin_bg() {
     telemetry.set_snapshot(snap);
 
     let paths = test_paths(tmp.path());
+    let mut policy = fast_test_policy(2);
+    // Explicitly opt into Background backfill QoS to verify live PRIO_DARWIN_BG set and clear.
+    policy.backfill.qos = QosTier::Background;
     let config = DaemonConfig {
         paths: paths.clone(),
-        policy: fast_test_policy(2),
+        policy,
         tick_interval: Duration::from_millis(50),
         leak_grace: Duration::from_millis(120),
     };
