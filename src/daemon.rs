@@ -1,7 +1,8 @@
 use crate::core::{
-    CapOverride, ControllerState, GateEvent, GateState, IdleAdmissionRequest, JobProvenance,
-    PolicyConfig, PriorityClass, QosTier, QueuedRequest, ResourceBudget, SlotRole,
-    TelemetrySnapshot, compute_budget, step,
+    CapOverride, CompiledEventQuery, ControllerState, EventEpisodeTracker, EventRingBuffer,
+    GateDomainEvent, GateEvent, GateEventPayload, GateState, IdleAdmissionRequest, JobProvenance,
+    PolicyConfig, PriorityClass, QosTier, QueuedRequest, ReplaySlice, ResourceBudget, SlotRole,
+    SubscriberCooldown, TelemetrySnapshot, compute_budget, step,
 };
 use crate::idle::{IdleTelemetry, IdleTelemetrySnapshot, NativeIdleTelemetry};
 use crate::jobserver::FifoJobserver;
@@ -12,11 +13,11 @@ use crate::process_tree::{
 };
 use crate::protocol::{
     ClientRequest, HeavySlotsStatus, IdleStatus, PressureStatus, STATUS_SCHEMA_VERSION,
-    ServerMessage, StatusSnapshot,
+    ServerMessage, StatusSnapshot, SubscriberSummary,
 };
 use crate::telemetry::{TelemetrySource, now_ms};
 use futures_util::{SinkExt, StreamExt};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -25,7 +26,7 @@ use std::thread;
 use std::time::{Duration, Instant as StdInstant};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::signal::unix::{SignalKind, signal as unix_signal};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::{Instant as TokioInstant, MissedTickBehavior};
 use tokio_util::codec::{Framed, LinesCodec, LinesCodecError};
@@ -54,6 +55,14 @@ impl ClientOutbox {
             let _ = tx.send(msg);
         }
     }
+}
+
+#[derive(Debug)]
+struct SubscribeRegistration {
+    subscriber_id: u64,
+    latest_seq: u64,
+    replay: Option<ReplaySlice>,
+    rx: broadcast::Receiver<GateDomainEvent>,
 }
 
 #[derive(Debug)]
@@ -89,6 +98,21 @@ enum DaemonCommand {
         jobserver_tokens: Option<usize>,
         reset: bool,
         reply: oneshot::Sender<ServerMessage>,
+    },
+    Subscribe {
+        client_id: u64,
+        where_expr: String,
+        since_seq: Option<u64>,
+        reply: oneshot::Sender<Result<SubscribeRegistration, String>>,
+    },
+    SubscriberStats {
+        client_id: u64,
+        delivered_delta: u64,
+        last_event_seq: Option<u64>,
+        lagged_delta: u64,
+    },
+    Unsubscribe {
+        client_id: u64,
     },
 }
 
@@ -344,6 +368,8 @@ struct DaemonActor {
     status_signal: Option<StatusSignal>,
     topology: crate::core::HardwareTopology,
     last_sample: TelemetrySnapshot,
+    last_clock_ms: u64,
+    last_sample_at: TokioInstant,
     last_idle_sample: IdleTelemetrySnapshot,
     controller: ControllerState,
     state: GateState,
@@ -355,9 +381,36 @@ struct DaemonActor {
     slot_fifos: HashMap<u64, FifoJobserver>,
     health_sample_interval: Duration,
     last_health_sample_at: Option<TokioInstant>,
+    event_ring: EventRingBuffer,
+    event_tx: broadcast::Sender<GateDomainEvent>,
+    episode_tracker: EventEpisodeTracker,
+    subscribers: BTreeMap<u64, SubscriberSummary>,
 }
 
 impl DaemonActor {
+    fn current_timestamp_ms(&self) -> u64 {
+        self.last_clock_ms
+            .saturating_add(self.last_sample_at.elapsed().as_millis() as u64)
+    }
+
+    fn emit_domain_event(&mut self, ts_ms: u64, payload: GateEventPayload) {
+        let event = self.event_ring.push(ts_ms, payload);
+        let _ = self.event_tx.send(event);
+    }
+
+    fn evaluate_threshold_events(&mut self, ts_ms: u64) {
+        let (next_tracker, payloads) = self.episode_tracker.evaluate_thresholds(
+            &self.state,
+            &self.budget,
+            ts_ms,
+            &self.config.policy.events,
+        );
+        self.episode_tracker = next_tracker;
+        for payload in payloads {
+            self.emit_domain_event(ts_ms, payload);
+        }
+    }
+
     fn publish(&self) {
         let snapshot = build_status_snapshot(
             self.daemon_pid,
@@ -371,6 +424,7 @@ impl DaemonActor {
             self.last_sample,
             self.last_idle_sample,
             self.topology,
+            self.subscribers.values().cloned().collect(),
         );
         publish_status(
             &self.config.paths.status_file,
@@ -383,6 +437,7 @@ impl DaemonActor {
         &mut self,
         pending_events: Vec<GateEvent>,
         direct_reply: Option<(oneshot::Sender<ServerMessage>, ServerMessage)>,
+        ts_ms: u64,
     ) {
         let mut granted_fifos: HashMap<u64, String> = HashMap::new();
         for event in &pending_events {
@@ -391,8 +446,9 @@ impl DaemonActor {
                     id,
                     role,
                     qos,
+                    active_slots,
+                    slot_limit,
                     fifo_tokens,
-                    ..
                 } => {
                     let fifo_path = self.config.paths.slot_fifo_path(*id);
                     if let Ok(fifo) = FifoJobserver::create(fifo_path.clone(), *fifo_tokens) {
@@ -402,11 +458,23 @@ impl DaemonActor {
                         self.state = self.state.set_holder_fifo_path(*id, fifo_str.clone());
                         granted_fifos.insert(*id, fifo_str);
                     }
-                    if *role == SlotRole::Backfill && *qos == QosTier::Background {
-                        if let Some(holder) = self.state.active_holders.iter().find(|h| h.id == *id)
-                        {
+                    if let Some(holder) = self.state.active_holders.iter().find(|h| h.id == *id) {
+                        if *role == SlotRole::Backfill && *qos == QosTier::Background {
                             let _ = self.process_tree.apply_background_qos(holder.pid);
                         }
+                        let payload = GateEventPayload::SlotGranted {
+                            slot_id: holder.id,
+                            pid: holder.pid,
+                            role: *role,
+                            qos: *qos,
+                            priority_class: holder.priority_class,
+                            command: holder.command.clone(),
+                            wait_ms: holder.health.wait_ms,
+                            active_slots: *active_slots,
+                            slot_limit: *slot_limit,
+                            provenance: holder.provenance.clone(),
+                        };
+                        self.emit_domain_event(ts_ms, payload);
                     }
                 }
                 GateEvent::Promote {
@@ -448,6 +516,8 @@ impl DaemonActor {
             }
         }
 
+        self.evaluate_threshold_events(ts_ms);
+
         // Write status.json before dispatching client replies so callers observe consistent state.
         self.publish();
 
@@ -463,6 +533,7 @@ impl DaemonActor {
     }
 
     fn handle_command(&mut self, cmd: DaemonCommand) {
+        let ts_ms = self.current_timestamp_ms();
         let (pending_events, direct_reply) = match cmd {
             DaemonCommand::Acquire {
                 client_id,
@@ -476,15 +547,27 @@ impl DaemonActor {
                 mut outbox,
             } => {
                 if let Some(ancestor) = self.state.find_ancestor_holder(&ancestor_pids) {
+                    let ancestor_slot_id = ancestor.id;
+                    let ancestor_pid = ancestor.pid;
+                    self.emit_domain_event(
+                        ts_ms,
+                        GateEventPayload::SlotReentrant {
+                            pid,
+                            command,
+                            ancestor_slot_id,
+                            ancestor_pid,
+                            provenance,
+                        },
+                    );
                     let msg = ServerMessage::Reentrant {
-                        ancestor_slot_id: ancestor.id,
-                        ancestor_pid: ancestor.pid,
+                        ancestor_slot_id,
+                        ancestor_pid,
                     };
                     outbox.send_decision(msg);
                     return;
                 }
                 self.clients.insert(client_id, outbox);
-                let enqueued_at_ms = self.last_sample.timestamp_ms;
+                let enqueued_at_ms = ts_ms;
                 let resolved_epoch = task_epoch_ms.filter(|&ms| ms > 0).unwrap_or(enqueued_at_ms);
                 let req = QueuedRequest {
                     id: client_id,
@@ -539,16 +622,15 @@ impl DaemonActor {
                 reply,
             } => {
                 self.last_idle_sample = self.idle_telemetry.sample_idle();
-                let ts_ms = now_ms();
                 let req = QueuedRequest {
                     id: client_id,
                     pid,
-                    command,
+                    command: command.clone(),
                     enqueued_at_ms: ts_ms,
                     priority_class: PriorityClass::Idle,
                     task_epoch_ms: ts_ms,
                     allow_backfill: false,
-                    provenance,
+                    provenance: provenance.clone(),
                     blocked_by: None,
                 };
                 let new_budget = compute_budget(
@@ -557,7 +639,7 @@ impl DaemonActor {
                     &self.config.policy,
                     &self.state.cap_override,
                     self.state.active_holders.len(),
-                    self.state.queue_head_wait_ms(self.last_sample.timestamp_ms),
+                    self.state.queue_head_wait_ms(ts_ms),
                 );
                 let (next_state, outcome) = self.state.try_acquire_idle(
                     req,
@@ -576,15 +658,32 @@ impl DaemonActor {
                         active_slots,
                         slot_limit,
                         fifo_tokens,
-                    }) => ServerMessage::Granted {
-                        slot_id: id,
-                        role,
-                        qos,
-                        active_slots,
-                        slot_limit,
-                        jobserver_fifo: None,
-                        fifo_tokens: Some(fifo_tokens),
-                    },
+                    }) => {
+                        self.emit_domain_event(
+                            ts_ms,
+                            GateEventPayload::SlotGranted {
+                                slot_id: id,
+                                pid,
+                                role,
+                                qos,
+                                priority_class: PriorityClass::Idle,
+                                command,
+                                wait_ms: 0,
+                                active_slots,
+                                slot_limit,
+                                provenance,
+                            },
+                        );
+                        ServerMessage::Granted {
+                            slot_id: id,
+                            role,
+                            qos,
+                            active_slots,
+                            slot_limit,
+                            jobserver_fifo: None,
+                            fifo_tokens: Some(fifo_tokens),
+                        }
+                    }
                     Ok(GateEvent::NotifyQueued { reason, .. }) => ServerMessage::Denied { reason },
                     Ok(GateEvent::Promote { .. } | GateEvent::SetBackgroundQos { .. }) => {
                         ServerMessage::Denied {
@@ -600,13 +699,25 @@ impl DaemonActor {
             DaemonCommand::Release { client_id } => {
                 self.clients.remove(&client_id);
                 self.slot_fifos.remove(&client_id);
+                let released_holder = self
+                    .state
+                    .active_holders
+                    .iter()
+                    .find(|h| h.id == client_id)
+                    .cloned()
+                    .or_else(|| {
+                        self.state
+                            .active_idle_holder
+                            .as_ref()
+                            .filter(|h| h.id == client_id)
+                            .cloned()
+                    });
                 let active_after = self
                     .state
                     .active_holders
                     .iter()
                     .filter(|h| h.id != client_id)
                     .count();
-                let ts_ms = self.last_sample.timestamp_ms;
                 let new_budget = compute_budget(
                     &self.topology,
                     &self.controller,
@@ -624,6 +735,23 @@ impl DaemonActor {
                 );
                 self.state = next_state;
                 self.budget = new_budget;
+                if let Some(holder) = released_holder {
+                    self.emit_domain_event(
+                        ts_ms,
+                        GateEventPayload::SlotReleased {
+                            slot_id: holder.id,
+                            pid: holder.pid,
+                            role: holder.role,
+                            priority_class: holder.priority_class,
+                            command: holder.command,
+                            wait_ms: holder.health.wait_ms,
+                            duration_ms: ts_ms.saturating_sub(holder.acquired_at_ms),
+                            peak_rss_bytes: holder.health.peak_rss_bytes,
+                            cpu_ms: holder.health.last_cpu_sample.map(|(_, ns)| ns / 1_000_000),
+                            provenance: holder.provenance,
+                        },
+                    );
+                }
                 (events, None)
             }
             DaemonCommand::SetCap {
@@ -643,7 +771,6 @@ impl DaemonActor {
                 };
                 let prev_budget = self.budget.clone();
                 let updated_state = self.state.with_cap_override(next_override);
-                let ts_ms = self.last_sample.timestamp_ms;
                 let new_budget = compute_budget(
                     &self.topology,
                     &self.controller,
@@ -663,19 +790,103 @@ impl DaemonActor {
                 self.budget = new_budget;
                 let _ = self.jobserver.resize(self.budget.jobserver_token_target);
                 resize_active_slot_fifos(&mut self.slot_fifos, &self.state, &self.budget);
+                let action = if reset { "reset_cap" } else { "set_cap" };
+                let detail = format!(
+                    "heavy_slots={}, jobserver_tokens={}",
+                    self.budget.heavy_slot_limit, self.budget.jobserver_token_target
+                );
+                self.emit_domain_event(
+                    ts_ms,
+                    GateEventPayload::SupervisorChanged {
+                        action: action.to_string(),
+                        actor: "cli".to_string(),
+                        reason: String::new(),
+                        detail,
+                    },
+                );
                 let msg = ServerMessage::CapUpdated {
                     heavy_slot_limit: self.budget.heavy_slot_limit,
                     jobserver_token_target: self.budget.jobserver_token_target,
                 };
                 (events, Some((reply, msg)))
             }
+            DaemonCommand::Subscribe {
+                client_id,
+                where_expr,
+                since_seq,
+                reply,
+            } => {
+                let max_subs = self.config.policy.events.max_subscribers.max(1);
+                if self.subscribers.len() >= max_subs {
+                    let _ = reply.send(Err(format!(
+                        "maximum active subscribers ({max_subs}) reached"
+                    )));
+                    return;
+                }
+                // Subscribe to the broadcast channel before snapshotting the ring buffer so
+                // zero events can slip between replay and live delivery.
+                let rx = self.event_tx.subscribe();
+                let replay = since_seq.map(|seq| self.event_ring.replay_since(seq));
+                let latest_seq = self.event_ring.latest_seq();
+                self.subscribers.insert(
+                    client_id,
+                    SubscriberSummary {
+                        id: client_id,
+                        where_expr,
+                        connected_at_ms: now_ms(),
+                        events_delivered: 0,
+                        last_event_seq: None,
+                        lagged_events: 0,
+                    },
+                );
+                self.publish();
+                let _ = reply.send(Ok(SubscribeRegistration {
+                    subscriber_id: client_id,
+                    latest_seq,
+                    replay,
+                    rx,
+                }));
+                return;
+            }
+            DaemonCommand::SubscriberStats {
+                client_id,
+                delivered_delta,
+                last_event_seq,
+                lagged_delta,
+            } => {
+                if let Some(sub) = self.subscribers.get_mut(&client_id) {
+                    sub.events_delivered = sub.events_delivered.saturating_add(delivered_delta);
+                    if let Some(seq) = last_event_seq {
+                        sub.last_event_seq = Some(seq);
+                    }
+                    sub.lagged_events = sub.lagged_events.saturating_add(lagged_delta);
+                    self.publish();
+                }
+                return;
+            }
+            DaemonCommand::Unsubscribe { client_id } => {
+                if self.subscribers.remove(&client_id).is_some() {
+                    self.publish();
+                }
+                return;
+            }
         };
 
-        self.apply_post_transition(pending_events, direct_reply);
+        self.apply_post_transition(pending_events, direct_reply, ts_ms);
     }
 
     fn handle_telemetry_tick(&mut self) {
         let sample = self.telemetry.sample();
+        let now_inst = TokioInstant::now();
+        let elapsed_ms = now_inst
+            .saturating_duration_since(self.last_sample_at)
+            .as_millis() as u64;
+        let ts_ms = self
+            .last_clock_ms
+            .saturating_add(elapsed_ms)
+            .max(sample.timestamp_ms);
+        self.last_clock_ms = ts_ms;
+        self.last_sample_at = now_inst;
         self.last_idle_sample = self.idle_telemetry.sample_idle();
         let prev_pressure_state = self.controller.state;
         self.controller = step(
@@ -684,8 +895,11 @@ impl DaemonActor {
             &self.topology,
             &self.config.policy,
         );
+        self.last_sample = sample;
+
         if self.controller.state != prev_pressure_state {
             let reasons = self.controller.reasons(&self.config.policy);
+            let signals = self.controller.signals(&self.config.policy);
             eprintln!(
                 "floodgate: state {} -> {} (raw={}, kernel_level={}, swap_in={:.1} MiB/s, swap_out={:.1} MiB/s, reasons=[{}])",
                 prev_pressure_state,
@@ -696,8 +910,19 @@ impl DaemonActor {
                 self.controller.ewma.swapout_mib_per_s,
                 reasons.join("; "),
             );
+            self.emit_domain_event(
+                ts_ms,
+                GateEventPayload::PressureChanged {
+                    from: prev_pressure_state,
+                    to: self.controller.state,
+                    raw_state: signals.raw_state,
+                    reasons,
+                    swapin_mib_per_s: signals.swapin_mib_per_s,
+                    swapout_mib_per_s: signals.swapout_mib_per_s,
+                    swap_headroom_gib: signals.swap_headroom_gib,
+                },
+            );
         }
-        self.last_sample = sample;
 
         let prev_budget = self.budget.clone();
         let new_budget = compute_budget(
@@ -706,12 +931,12 @@ impl DaemonActor {
             &self.config.policy,
             &self.state.cap_override,
             self.state.active_holders.len(),
-            self.state.queue_head_wait_ms(self.last_sample.timestamp_ms),
+            self.state.queue_head_wait_ms(ts_ms),
         );
         let (next_state, events) = self.state.on_budget_update_with_policy(
             Some(&prev_budget),
             &new_budget,
-            self.last_sample.timestamp_ms,
+            ts_ms,
             &self.config.policy.priority,
             &self.config.policy.health.opaque_worker_tools,
         );
@@ -734,7 +959,6 @@ impl DaemonActor {
                 .is_none_or(|prev| now_inst.duration_since(prev) >= self.health_sample_interval);
             if due {
                 self.last_health_sample_at = Some(now_inst);
-                let sample_ts = now_ms();
                 let holder_roots: Vec<(u64, u32)> = self
                     .state
                     .active_holders
@@ -742,9 +966,7 @@ impl DaemonActor {
                     .map(|h| (h.id, h.child_pid.unwrap_or(h.pid)))
                     .collect();
                 for (holder_id, root_pid) in holder_roots {
-                    if let Some(metrics) =
-                        self.process_tree_sampler.sample_tree(root_pid, sample_ts)
-                    {
+                    if let Some(metrics) = self.process_tree_sampler.sample_tree(root_pid, ts_ms) {
                         self.state = self.state.update_holder_health(
                             holder_id,
                             metrics,
@@ -758,11 +980,26 @@ impl DaemonActor {
         }
 
         let active_builds = self.telemetry.count_active_build_processes();
-        let _ = self
+        if let Ok(recovered) = self
             .jobserver
-            .check_and_recover_leaks(active_builds, StdInstant::now());
+            .check_and_recover_leaks(active_builds, StdInstant::now())
+        {
+            if recovered > 0 {
+                let js_status = self
+                    .jobserver
+                    .status(self.state.cap_override.jobserver_tokens);
+                self.emit_domain_event(
+                    ts_ms,
+                    GateEventPayload::JobserverLeaksRecovered {
+                        recovered_tokens: recovered,
+                        in_use: js_status.in_use,
+                        target: js_status.target,
+                    },
+                );
+            }
+        }
 
-        self.apply_post_transition(events, None);
+        self.apply_post_transition(events, None, ts_ms);
     }
 }
 
@@ -835,6 +1072,8 @@ pub async fn run_daemon_async(
     let tick_dur = config.tick_interval.max(Duration::from_millis(1));
     let health_sample_interval =
         Duration::from_millis(config.policy.health.sample_interval_ms.max(100));
+    let ring_capacity = config.policy.events.ring_capacity.max(16);
+    let (event_tx, _) = broadcast::channel::<GateDomainEvent>(ring_capacity);
 
     let mut actor = DaemonActor {
         config,
@@ -844,7 +1083,9 @@ pub async fn run_daemon_async(
         process_tree_sampler,
         status_signal,
         topology,
+        last_clock_ms: last_sample.timestamp_ms,
         last_sample,
+        last_sample_at: TokioInstant::now(),
         last_idle_sample,
         controller,
         state,
@@ -856,6 +1097,10 @@ pub async fn run_daemon_async(
         slot_fifos: HashMap::new(),
         health_sample_interval,
         last_health_sample_at: None,
+        event_ring: EventRingBuffer::new(ring_capacity),
+        event_tx,
+        episode_tracker: EventEpisodeTracker::new(),
+        subscribers: BTreeMap::new(),
     };
 
     actor.publish();
@@ -1191,6 +1436,182 @@ async fn handle_client_connection_async(
             )
             .await;
         }
+        ClientRequest::Subscribe {
+            where_expr,
+            since_seq,
+            cooldown_ms,
+        } => {
+            let query = match CompiledEventQuery::compile(where_expr.as_deref(), cooldown_ms) {
+                Ok(q) => q,
+                Err(err) => {
+                    let _ = send_json_line_async(
+                        &mut framed,
+                        &ServerMessage::Error {
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+            };
+
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .send(DaemonCommand::Subscribe {
+                    client_id,
+                    where_expr: query.raw_expr().to_string(),
+                    since_seq,
+                    reply: reply_tx,
+                })
+                .await
+                .is_err()
+            {
+                return;
+            }
+
+            let Ok(Ok(reg_res)) = tokio::time::timeout(Duration::from_secs(5), reply_rx).await
+            else {
+                return;
+            };
+            let mut reg = match reg_res {
+                Ok(reg) => reg,
+                Err(message) => {
+                    let _ =
+                        send_json_line_async(&mut framed, &ServerMessage::Error { message }).await;
+                    return;
+                }
+            };
+
+            if send_json_line_async(
+                &mut framed,
+                &ServerMessage::Subscribed {
+                    subscriber_id: reg.subscriber_id,
+                    where_expr: query.raw_expr().to_string(),
+                    latest_seq: reg.latest_seq,
+                },
+            )
+            .await
+            .is_err()
+            {
+                let _ = tx.send(DaemonCommand::Unsubscribe { client_id }).await;
+                return;
+            }
+
+            let mut last_seq_sent: u64 = 0;
+            let mut cooldown = SubscriberCooldown::new(query.cooldown_ms());
+
+            if let Some(replay) = reg.replay.take() {
+                if replay.dropped > 0 {
+                    if send_json_line_async(
+                        &mut framed,
+                        &ServerMessage::Lagged {
+                            dropped: replay.dropped,
+                        },
+                    )
+                    .await
+                    .is_err()
+                    {
+                        let _ = tx.send(DaemonCommand::Unsubscribe { client_id }).await;
+                        return;
+                    }
+                    let _ = tx.try_send(DaemonCommand::SubscriberStats {
+                        client_id,
+                        delivered_delta: 0,
+                        last_event_seq: None,
+                        lagged_delta: replay.dropped,
+                    });
+                }
+
+                for event in replay.events {
+                    let seq = event.seq;
+                    let kind = event.kind();
+                    let ts = event.timestamp_ms;
+                    if seq > last_seq_sent && query.matches(&event) && cooldown.allow(kind, ts) {
+                        if send_json_line_async(
+                            &mut framed,
+                            &ServerMessage::Event {
+                                event: Box::new(event),
+                            },
+                        )
+                        .await
+                        .is_err()
+                        {
+                            let _ = tx.send(DaemonCommand::Unsubscribe { client_id }).await;
+                            return;
+                        }
+                        last_seq_sent = seq;
+                        let _ = tx.try_send(DaemonCommand::SubscriberStats {
+                            client_id,
+                            delivered_delta: 1,
+                            last_event_seq: Some(seq),
+                            lagged_delta: 0,
+                        });
+                    } else if seq > last_seq_sent {
+                        last_seq_sent = seq;
+                    }
+                }
+            }
+
+            loop {
+                tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    recv = reg.rx.recv() => match recv {
+                        Ok(event) => {
+                            let seq = event.seq;
+                            if seq <= last_seq_sent {
+                                continue;
+                            }
+                            last_seq_sent = seq;
+                            let kind = event.kind();
+                            let ts = event.timestamp_ms;
+                            if query.matches(&event) && cooldown.allow(kind, ts) {
+                                if send_json_line_async(
+                                    &mut framed,
+                                    &ServerMessage::Event {
+                                        event: Box::new(event),
+                                    },
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    break;
+                                }
+                                let _ = tx.try_send(DaemonCommand::SubscriberStats {
+                                    client_id,
+                                    delivered_delta: 1,
+                                    last_event_seq: Some(seq),
+                                    lagged_delta: 0,
+                                });
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(dropped)) => {
+                            if send_json_line_async(
+                                &mut framed,
+                                &ServerMessage::Lagged { dropped },
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break;
+                            }
+                            let _ = tx.try_send(DaemonCommand::SubscriberStats {
+                                client_id,
+                                delivered_delta: 0,
+                                last_event_seq: None,
+                                lagged_delta: dropped,
+                            });
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    },
+                    frame = framed.next() => match frame {
+                        Some(Ok(_)) => continue,
+                        Some(Err(_)) | None => break,
+                    }
+                }
+            }
+
+            let _ = tx.send(DaemonCommand::Unsubscribe { client_id }).await;
+        }
         ClientRequest::Acquire {
             pid,
             command,
@@ -1312,6 +1733,7 @@ fn build_status_snapshot(
     telemetry: TelemetrySnapshot,
     idle_telemetry: IdleTelemetrySnapshot,
     topology: crate::core::HardwareTopology,
+    subscribers: Vec<SubscriberSummary>,
 ) -> StatusSnapshot {
     StatusSnapshot {
         schema_version: STATUS_SCHEMA_VERSION,
@@ -1351,6 +1773,7 @@ fn build_status_snapshot(
             .admission_block_reason
             .as_ref()
             .map(ToString::to_string),
+        subscribers,
     }
 }
 

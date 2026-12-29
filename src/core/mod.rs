@@ -1,17 +1,26 @@
 #![forbid(unsafe_code)]
 
 pub mod budget;
+pub mod events;
 pub mod idle_gate;
 pub mod pressure;
+pub mod query;
 pub mod scheduler;
 pub mod types;
 
 pub use budget::{AdmissionBlockReason, CapOverride, ResourceBudget, compute_budget};
+pub use events::{
+    DEFAULT_EVENT_RING_CAPACITY, EVENT_SCHEMA_VERSION, EventEpisodeTracker, EventRingBuffer,
+    GateDomainEvent, GateEventPayload, ReplaySlice,
+};
 pub use idle_gate::{
     AdmissionClass, IdleAdmissionRequest, IdleDenialReason, evaluate_idle_admission,
 };
 pub use pressure::{
     ControllerState, CounterSnapshot, PressureSignals, RateEwma, SignalLevels, step,
+};
+pub use query::{
+    CompiledEventQuery, KNOWN_EVENT_IDENTIFIERS, QueryCompileError, SubscriberCooldown,
 };
 pub use scheduler::{
     GateEvent, GateState, Holder, HolderSummary, QueuedRequest, compute_jobserver_delta,
@@ -20,10 +29,10 @@ pub use scheduler::{
 };
 pub use types::{
     BackfillBlockReason, BackfillPolicyConfig, Band, BudgetPolicyConfig, CpuTicks,
-    DEFAULT_OPAQUE_WORKER_TOOLS, DecompressBands, HardwareTopology, HealthPolicyConfig,
-    HolderHealth, HolderStallState, HysteresisConfig, HysteresisDurations, JobProvenance,
-    LegacyStaticConfig, LegacyStaticThresholds, MemoryPolicyConfig, MemoryPressure, PolicyConfig,
-    PressureState, PriorityClass, PriorityPolicyConfig, ProcessTreeMetrics, QosTier,
+    DEFAULT_OPAQUE_WORKER_TOOLS, DecompressBands, EventsPolicyConfig, HardwareTopology,
+    HealthPolicyConfig, HolderHealth, HolderStallState, HysteresisConfig, HysteresisDurations,
+    JobProvenance, LegacyStaticConfig, LegacyStaticThresholds, MemoryPolicyConfig, MemoryPressure,
+    PolicyConfig, PressureState, PriorityClass, PriorityPolicyConfig, ProcessTreeMetrics, QosTier,
     QueueBlockReason, SamplingConfig, SlotRole, StarvationConfig, StateBudgetPolicy,
     SwapHeadroomBands, SwapinBands, SwapoutBands, TelemetrySnapshot, ThermalPolicyConfig,
     ThermalState, WorkerVisibility, classify_worker_visibility, compute_cpu_utilization,

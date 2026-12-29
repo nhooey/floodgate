@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use floodgate::client::{
-    RunOptions, exit_code_from_i32, format_status, read_status, run_gated_command, send_cap_update,
+    RunOptions, SubscribeOptions, exit_code_from_i32, format_status, read_status,
+    run_gated_command, run_subscribe, send_cap_update,
 };
 use floodgate::config::Config;
 use floodgate::core::{ControllerState, PriorityClass, step};
@@ -187,6 +188,33 @@ enum Commands {
         /// Arguments passed through to the target tool.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
+    },
+
+    /// Stream server-filtered daemon domain events matching a CEL predicate.
+    Subscribe {
+        /// CEL boolean filter expression (defaults to matching all events).
+        #[arg(long = "where")]
+        where_expr: Option<String>,
+
+        /// Replay buffered events with sequence number strictly greater than this cursor.
+        #[arg(long)]
+        since_seq: Option<u64>,
+
+        /// Exit cleanly with status 0 after receiving the first matching event.
+        #[arg(long)]
+        once: bool,
+
+        /// Exit cleanly with status 0 after receiving this many matching events.
+        #[arg(long)]
+        max_events: Option<usize>,
+
+        /// Minimum per-event-kind interval between delivered alerts (e.g. 30s, 5m).
+        #[arg(long)]
+        cooldown: Option<String>,
+
+        /// Emit one compact JSON event object per line (NDJSON).
+        #[arg(long)]
+        jsonl: bool,
     },
 
     /// Read-only telemetry recorder for host calibration.
@@ -496,6 +524,50 @@ fn main() -> ExitCode {
                 jobserver_fifo: cli.jobserver_fifo,
             },
         ),
+        Commands::Subscribe {
+            where_expr,
+            since_seq,
+            once,
+            max_events,
+            cooldown,
+            jsonl,
+        } => {
+            let config_runtime_dir = Config::load(cli.config.as_deref())
+                .ok()
+                .and_then(|c| c.runtime_dir);
+            let paths = GatePaths::resolve_with_runtime_dir(
+                config_runtime_dir,
+                cli.socket,
+                cli.status_file,
+                cli.jobserver_fifo,
+            );
+            let cooldown_ms = match cooldown {
+                Some(raw) => match humantime::parse_duration(&raw) {
+                    Ok(dur) => dur.as_millis().min(u64::MAX as u128) as u64,
+                    Err(err) => {
+                        eprintln!("floodgate subscribe error: invalid --cooldown '{raw}': {err}");
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => 0,
+            };
+            let opts = SubscribeOptions {
+                socket_path: paths.socket_path,
+                where_expr,
+                since_seq,
+                once,
+                max_events,
+                cooldown_ms,
+                jsonl,
+            };
+            match run_subscribe(&opts) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("floodgate subscribe error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Commands::Sample {
             interval,
             duration,
@@ -685,5 +757,45 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn cli_parses_subscribe_flags() {
+        let parsed = Cli::try_parse_from([
+            "floodgate",
+            "subscribe",
+            "--where",
+            r#"kind == "holder.stalled" && elapsed >= duration("5m")"#,
+            "--since-seq",
+            "42",
+            "--once",
+            "--max-events",
+            "3",
+            "--cooldown",
+            "30s",
+            "--jsonl",
+        ])
+        .expect("subscribe flags should parse");
+        match parsed.command {
+            Commands::Subscribe {
+                where_expr,
+                since_seq,
+                once,
+                max_events,
+                cooldown,
+                jsonl,
+            } => {
+                assert_eq!(
+                    where_expr.as_deref(),
+                    Some(r#"kind == "holder.stalled" && elapsed >= duration("5m")"#)
+                );
+                assert_eq!(since_seq, Some(42));
+                assert!(once);
+                assert_eq!(max_events, Some(3));
+                assert_eq!(cooldown.as_deref(), Some("30s"));
+                assert!(jsonl);
+            }
+            other => panic!("expected Subscribe command, got {other:?}"),
+        }
     }
 }

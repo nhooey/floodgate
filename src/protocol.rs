@@ -1,7 +1,7 @@
 use crate::core::{
-    HardwareTopology, Holder, HolderSummary, JobProvenance, MemoryPressure, PressureSignals,
-    PressureState, PriorityClass, QosTier, QueueBlockReason, QueuedRequest, SlotRole,
-    TelemetrySnapshot, ThermalState,
+    GateDomainEvent, HardwareTopology, Holder, HolderSummary, JobProvenance, MemoryPressure,
+    PressureSignals, PressureState, PriorityClass, QosTier, QueueBlockReason, QueuedRequest,
+    SlotRole, TelemetrySnapshot, ThermalState,
 };
 use crate::idle::{HumanIdleReading, PowerSource};
 use serde::{Deserialize, Serialize};
@@ -51,11 +51,22 @@ pub enum ClientRequest {
         #[serde(default)]
         reset: bool,
     },
+    Subscribe {
+        /// Optional CEL boolean predicate filtering delivered events (defaults to `"true"`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        where_expr: Option<String>,
+        /// Optional monotonic event sequence cursor to replay missed events from the ring buffer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_seq: Option<u64>,
+        /// Optional per-event-kind delivery cooldown in milliseconds.
+        #[serde(default)]
+        cooldown_ms: u64,
+    },
     Ping,
 }
 
 /// Line-delimited JSON messages sent from the daemon back to clients over the Unix socket.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
     Queued {
@@ -101,12 +112,35 @@ pub enum ServerMessage {
         heavy_slot_limit: usize,
         jobserver_token_target: usize,
     },
+    Subscribed {
+        subscriber_id: u64,
+        where_expr: String,
+        latest_seq: u64,
+    },
+    Event {
+        event: Box<GateDomainEvent>,
+    },
+    Lagged {
+        dropped: u64,
+    },
     Pong {
         pid: u32,
     },
     Error {
         message: String,
     },
+}
+
+/// Active event-stream subscriber summary exposed in `status.json` for watchdog verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubscriberSummary {
+    pub id: u64,
+    pub where_expr: String,
+    pub connected_at_ms: u64,
+    pub events_delivered: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_event_seq: Option<u64>,
+    pub lagged_events: u64,
 }
 
 /// Heavy-command slot summary embedded in `status.json`.
@@ -184,4 +218,6 @@ pub struct StatusSnapshot {
     pub topology: HardwareTopology,
     pub recommended_qos: QosTier,
     pub admission_blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subscribers: Vec<SubscriberSummary>,
 }

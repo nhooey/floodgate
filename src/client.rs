@@ -1,7 +1,8 @@
 use crate::config::{RoleArgsConfig, RoleEnvConfig};
 use crate::core::{
-    HolderStallState, HolderSummary, IdleAdmissionRequest, JobProvenance, MemoryPressure,
-    PriorityClass, QosTier, SlotRole, ThermalState, WorkerVisibility,
+    GateDomainEvent, GateEventPayload, HolderStallState, HolderSummary, IdleAdmissionRequest,
+    JobProvenance, MemoryPressure, PriorityClass, QosTier, SlotRole, ThermalState,
+    WorkerVisibility,
 };
 use crate::epoch::{
     ProcessAncestor, collect_ancestors, resolve_initiator_from_ancestors,
@@ -531,7 +532,11 @@ fn acquire_slot(
             ServerMessage::Denied { reason } | ServerMessage::Error { message: reason } => {
                 return Err(io::Error::other(reason));
             }
-            ServerMessage::CapUpdated { .. } | ServerMessage::Pong { .. } => {}
+            ServerMessage::CapUpdated { .. }
+            | ServerMessage::Subscribed { .. }
+            | ServerMessage::Event { .. }
+            | ServerMessage::Lagged { .. }
+            | ServerMessage::Pong { .. } => {}
         }
     }
 }
@@ -722,6 +727,236 @@ fn status_to_exit_code(status: std::process::ExitStatus) -> i32 {
 
 pub fn exit_code_from_i32(code: i32) -> ExitCode {
     ExitCode::from(code.clamp(0, 255) as u8)
+}
+
+/// Options for `floodgate subscribe`.
+#[derive(Debug, Clone)]
+pub struct SubscribeOptions {
+    pub socket_path: PathBuf,
+    pub where_expr: Option<String>,
+    pub since_seq: Option<u64>,
+    pub once: bool,
+    pub max_events: Option<usize>,
+    pub cooldown_ms: u64,
+    pub jsonl: bool,
+}
+
+/// Connect synchronously to the daemon event stream, validate the subscription, and stream
+/// matching events to stdout until `--once`/`--max-events`, EOF, `BrokenPipe`, or `SIGINT`/`SIGTERM`.
+pub fn run_subscribe(opts: &SubscribeOptions) -> io::Result<()> {
+    let mut stream = UnixStream::connect(&opts.socket_path)?;
+    let req = ClientRequest::Subscribe {
+        where_expr: opts.where_expr.clone(),
+        since_seq: opts.since_seq,
+        cooldown_ms: opts.cooldown_ms,
+    };
+    let mut encoded =
+        serde_json::to_string(&req).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    encoded.push('\n');
+    stream.write_all(encoded.as_bytes())?;
+    stream.flush()?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line)?;
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "daemon closed connection before acknowledging subscription",
+        ));
+    }
+
+    let ack: ServerMessage = serde_json::from_str(line.trim())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    match ack {
+        ServerMessage::Subscribed { .. } => {}
+        ServerMessage::Error { message } => {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+        }
+        other => {
+            return Err(io::Error::other(format!(
+                "unexpected subscribe response: {other:?}"
+            )));
+        }
+    }
+
+    let effective_limit = match (opts.once, opts.max_events) {
+        (true, Some(n)) => Some(n.min(1)),
+        (true, None) => Some(1),
+        (false, limit) => limit,
+    };
+    if effective_limit == Some(0) {
+        return Ok(());
+    }
+
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, shutdown.clone());
+    let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, shutdown.clone());
+    let _ = reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(200)));
+
+    let mut stdout = io::stdout().lock();
+    let mut delivered: usize = 0;
+
+    while !shutdown.load(Ordering::SeqCst) {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let msg: ServerMessage = serde_json::from_str(line.trim())
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                match msg {
+                    ServerMessage::Event { event } => {
+                        let rendered = if opts.jsonl {
+                            serde_json::to_string(&event)
+                                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+                        } else {
+                            format_domain_event(&event)
+                        };
+                        if let Err(err) = writeln!(stdout, "{rendered}") {
+                            if err.kind() == io::ErrorKind::BrokenPipe {
+                                break;
+                            }
+                            return Err(err);
+                        }
+                        if let Err(err) = stdout.flush() {
+                            if err.kind() == io::ErrorKind::BrokenPipe {
+                                break;
+                            }
+                            return Err(err);
+                        }
+                        delivered += 1;
+                        if effective_limit.is_some_and(|limit| delivered >= limit) {
+                            break;
+                        }
+                    }
+                    ServerMessage::Lagged { dropped } => {
+                        eprintln!(
+                            "floodgate: warning: subscriber lagged (dropped {dropped} event(s))"
+                        );
+                    }
+                    ServerMessage::Error { message } => {
+                        return Err(io::Error::other(message));
+                    }
+                    _ => {}
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    Ok(())
+}
+
+/// Format a single [`GateDomainEvent`] into a compact human-readable line.
+pub fn format_domain_event(event: &GateDomainEvent) -> String {
+    let detail = match &event.payload {
+        GateEventPayload::PressureChanged {
+            from,
+            to,
+            swapin_mib_per_s,
+            swapout_mib_per_s,
+            ..
+        } => format!(
+            "{from} -> {to} (swap_in={swapin_mib_per_s:.1} MiB/s, swap_out={swapout_mib_per_s:.1} MiB/s)"
+        ),
+        GateEventPayload::SlotGranted {
+            slot_id,
+            pid,
+            role,
+            priority_class,
+            command,
+            wait_ms,
+            ..
+        } => format!(
+            "slot={slot_id} pid={pid} [{role}/{priority_class}] wait={wait_ms}ms: {}",
+            truncate_command(command, 64)
+        ),
+        GateEventPayload::SlotReleased {
+            slot_id,
+            pid,
+            role,
+            priority_class,
+            command,
+            wait_ms,
+            duration_ms,
+            ..
+        } => format!(
+            "slot={slot_id} pid={pid} [{role}/{priority_class}] wait={wait_ms}ms dur={duration_ms}ms: {}",
+            truncate_command(command, 64)
+        ),
+        GateEventPayload::SlotReentrant {
+            pid,
+            ancestor_slot_id,
+            ancestor_pid,
+            command,
+            ..
+        } => format!(
+            "pid={pid} ancestor_slot={ancestor_slot_id} ancestor_pid={ancestor_pid}: {}",
+            truncate_command(command, 64)
+        ),
+        GateEventPayload::HolderStalled {
+            slot_id,
+            pid,
+            elapsed_ms,
+            idle_for_ms,
+            same_repo_waiters,
+            command,
+            ..
+        } => format!(
+            "slot={slot_id} pid={pid} elapsed={elapsed_ms}ms idle={idle_for_ms}ms same_repo_waiters={same_repo_waiters}: {}",
+            truncate_command(command, 64)
+        ),
+        GateEventPayload::QueueWaitExceeded {
+            request_id,
+            pid,
+            priority_class,
+            wait_ms,
+            position,
+            queue_len,
+            command,
+            ..
+        } => format!(
+            "req={request_id} pid={pid} [{priority_class}] pos={position}/{queue_len} wait={wait_ms}ms: {}",
+            truncate_command(command, 64)
+        ),
+        GateEventPayload::QueueDepthCrossed {
+            depth,
+            threshold,
+            active_slots,
+            slot_limit,
+            ..
+        } => format!("depth={depth} (threshold={threshold}, active={active_slots}/{slot_limit})"),
+        GateEventPayload::JobserverLeaksRecovered {
+            recovered_tokens,
+            in_use,
+            target,
+        } => format!("recovered={recovered_tokens} in_use={in_use} target={target}"),
+        GateEventPayload::SupervisorChanged {
+            action,
+            actor,
+            reason,
+            detail,
+        } => {
+            if reason.is_empty() {
+                format!("{action} by {actor} ({detail})")
+            } else {
+                format!("{action} by {actor} ({detail}; reason: {reason})")
+            }
+        }
+    };
+    format!("[#{}] {} {detail}", event.seq, event.kind())
 }
 
 /// Send a dynamic cap adjustment to the running daemon (used by `wave-supervisor` and CLI).
@@ -983,6 +1218,22 @@ pub fn format_status(read: &DaemonStatusRead, json: bool) -> io::Result<String> 
                     ));
                 }
             }
+            if !s.subscribers.is_empty() {
+                out.push_str(&format!("\n  subscribers: {} active", s.subscribers.len()));
+                for sub in &s.subscribers {
+                    let last_seq = sub
+                        .last_event_seq
+                        .map_or_else(|| "none".to_string(), |seq| seq.to_string());
+                    out.push_str(&format!(
+                        "\n    - #{} (delivered {}, last_seq {}, lagged {}): {}",
+                        sub.id,
+                        sub.events_delivered,
+                        last_seq,
+                        sub.lagged_events,
+                        truncate_command(&sub.where_expr, 72)
+                    ));
+                }
+            }
             Ok(out)
         }
     }
@@ -1211,6 +1462,7 @@ mod tests {
             },
             recommended_qos: QosTier::Default,
             admission_blocked_reason: None,
+            subscribers: Vec::new(),
         };
 
         let text = format_status(&DaemonStatusRead::Online(Box::new(snapshot)), false).unwrap();

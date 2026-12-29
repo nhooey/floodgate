@@ -1,9 +1,9 @@
 use crate::core::{
     BackfillPolicyConfig, Band, BudgetPolicyConfig, DEFAULT_OPAQUE_WORKER_TOOLS, DecompressBands,
-    HealthPolicyConfig, HysteresisConfig, HysteresisDurations, LegacyStaticConfig,
-    LegacyStaticThresholds, MemoryPolicyConfig, PolicyConfig, PressureState, PriorityClass,
-    PriorityPolicyConfig, QosTier, SamplingConfig, StarvationConfig, StateBudgetPolicy,
-    SwapHeadroomBands, SwapinBands, SwapoutBands, ThermalPolicyConfig,
+    EventsPolicyConfig, HealthPolicyConfig, HysteresisConfig, HysteresisDurations,
+    LegacyStaticConfig, LegacyStaticThresholds, MemoryPolicyConfig, PolicyConfig, PressureState,
+    PriorityClass, PriorityPolicyConfig, QosTier, SamplingConfig, StarvationConfig,
+    StateBudgetPolicy, SwapHeadroomBands, SwapinBands, SwapoutBands, ThermalPolicyConfig,
 };
 use cli_plugin_config::{LoadSpec, Loaded, NamedYaml};
 use serde::{Deserialize, Serialize};
@@ -886,6 +886,59 @@ impl Default for HealthSection {
     }
 }
 
+fn default_event_ring_capacity() -> usize {
+    256
+}
+
+fn default_max_subscribers() -> usize {
+    32
+}
+
+fn default_queue_wait_exceeded_after() -> Duration {
+    Duration::from_secs(30)
+}
+
+fn default_queue_depth_threshold() -> usize {
+    5
+}
+
+/// Configuration for the daemon event ring buffer, subscriber cap, and alert thresholds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EventsSection {
+    #[serde(
+        default = "default_event_ring_capacity",
+        alias = "ring-capacity",
+        alias = "event_ring_capacity",
+        alias = "event-ring-capacity"
+    )]
+    pub ring_capacity: usize,
+    #[serde(default = "default_max_subscribers", alias = "max-subscribers")]
+    pub max_subscribers: usize,
+    #[serde(
+        with = "humantime_serde",
+        default = "default_queue_wait_exceeded_after",
+        alias = "queue-wait-exceeded-after"
+    )]
+    pub queue_wait_exceeded_after: Duration,
+    #[serde(
+        default = "default_queue_depth_threshold",
+        alias = "queue-depth-threshold"
+    )]
+    pub queue_depth_threshold: usize,
+}
+
+impl Default for EventsSection {
+    fn default() -> Self {
+        Self {
+            ring_capacity: default_event_ring_capacity(),
+            max_subscribers: default_max_subscribers(),
+            queue_wait_exceeded_after: default_queue_wait_exceeded_after(),
+            queue_depth_threshold: default_queue_depth_threshold(),
+        }
+    }
+}
+
 /// Top-level YAML configuration for `floodgate`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -912,6 +965,8 @@ pub struct Config {
     pub priority: PrioritySection,
     #[serde(default)]
     pub health: HealthSection,
+    #[serde(default)]
+    pub events: EventsSection,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shims: BTreeMap<String, ShimToolConfig>,
 }
@@ -932,6 +987,7 @@ impl Default for Config {
             starvation: StarvationSection::default(),
             priority: PrioritySection::default(),
             health: HealthSection::default(),
+            events: EventsSection::default(),
             shims: BTreeMap::new(),
         }
     }
@@ -1094,6 +1150,7 @@ impl Config {
 
         validate_backfill(self.backfill)?;
         validate_health(&self.health)?;
+        validate_events(&self.events)?;
 
         if self.starvation.states.contains(&PressureState::Critical) {
             return Err(ConfigError::Validation(
@@ -1217,8 +1274,34 @@ impl Config {
                 stall_after_ms: self.health.stall_after.as_millis() as u64,
                 opaque_worker_tools: self.health.opaque_worker_tools.clone(),
             },
+            events: EventsPolicyConfig {
+                ring_capacity: self.events.ring_capacity,
+                max_subscribers: self.events.max_subscribers,
+                queue_wait_exceeded_after_ms: self.events.queue_wait_exceeded_after.as_millis()
+                    as u64,
+                queue_depth_threshold: self.events.queue_depth_threshold,
+            },
         }
     }
+}
+
+fn validate_events(events: &EventsSection) -> Result<(), ConfigError> {
+    if events.ring_capacity < 16 {
+        return Err(ConfigError::Validation(
+            "events.ring_capacity must be at least 16".to_string(),
+        ));
+    }
+    if events.max_subscribers == 0 {
+        return Err(ConfigError::Validation(
+            "events.max_subscribers must be at least 1".to_string(),
+        ));
+    }
+    if events.queue_depth_threshold == 0 {
+        return Err(ConfigError::Validation(
+            "events.queue_depth_threshold must be at least 1".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_health(health: &HealthSection) -> Result<(), ConfigError> {
