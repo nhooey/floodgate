@@ -15,15 +15,19 @@ pub use pressure::{
 };
 pub use scheduler::{
     GateEvent, GateState, Holder, HolderSummary, QueuedRequest, compute_jobserver_delta,
-    compute_leaked_tokens, effective_priority_rank, format_wait_reason, queue_sort_key,
+    compute_leaked_tokens, compute_queue_block_reason, effective_priority_rank, format_wait_reason,
+    queue_sort_key, update_holder_health,
 };
 pub use types::{
-    BackfillBlockReason, BackfillPolicyConfig, Band, BudgetPolicyConfig, CpuTicks, DecompressBands,
-    HardwareTopology, HysteresisConfig, HysteresisDurations, LegacyStaticConfig,
-    LegacyStaticThresholds, MemoryPolicyConfig, MemoryPressure, PolicyConfig, PressureState,
-    PriorityClass, PriorityPolicyConfig, QosTier, SamplingConfig, SlotRole, StarvationConfig,
-    StateBudgetPolicy, SwapHeadroomBands, SwapinBands, SwapoutBands, TelemetrySnapshot,
-    ThermalPolicyConfig, ThermalState, compute_cpu_utilization,
+    BackfillBlockReason, BackfillPolicyConfig, Band, BudgetPolicyConfig, CpuTicks,
+    DEFAULT_OPAQUE_WORKER_TOOLS, DecompressBands, HardwareTopology, HealthPolicyConfig,
+    HolderHealth, HolderStallState, HysteresisConfig, HysteresisDurations, JobProvenance,
+    LegacyStaticConfig, LegacyStaticThresholds, MemoryPolicyConfig, MemoryPressure, PolicyConfig,
+    PressureState, PriorityClass, PriorityPolicyConfig, ProcessTreeMetrics, QosTier,
+    QueueBlockReason, SamplingConfig, SlotRole, StarvationConfig, StateBudgetPolicy,
+    SwapHeadroomBands, SwapinBands, SwapoutBands, TelemetrySnapshot, ThermalPolicyConfig,
+    ThermalState, WorkerVisibility, classify_worker_visibility, compute_cpu_utilization,
+    resolve_repo_root_with,
 };
 
 #[cfg(test)]

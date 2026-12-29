@@ -63,6 +63,37 @@ pub fn resolve_task_epoch_from_ancestors(
     chosen.unwrap_or(fallback_now_ms)
 }
 
+/// Identify the highest meaningful initiating process name from an already-collected ancestor
+/// chain (`ancestors[0]` is self), stopping below PID `<= 1` and `stop_list` entries.
+///
+/// Falls back to the immediate parent (`ancestors[1]`) if every ancestor is in `stop_list`.
+pub fn resolve_initiator_from_ancestors(
+    ancestors: &[ProcessAncestor],
+    stop_list: &[String],
+) -> Option<String> {
+    let mut chosen: Option<String> = None;
+    for ancestor in ancestors.iter().skip(1) {
+        if ancestor.pid <= 1 {
+            break;
+        }
+        let name = normalize_process_name(&ancestor.comm);
+        if name.is_empty() {
+            continue;
+        }
+        if matches_stop_list(&name, stop_list) {
+            break;
+        }
+        chosen = Some(name);
+    }
+    chosen.or_else(|| {
+        ancestors
+            .get(1)
+            .filter(|a| a.pid > 1)
+            .map(|a| normalize_process_name(&a.comm))
+            .filter(|s| !s.is_empty())
+    })
+}
+
 /// Resolve the caller's task epoch in milliseconds using the live OS process tree.
 pub fn resolve_task_epoch(
     explicit_epoch_ms: Option<u64>,

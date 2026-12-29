@@ -1,13 +1,18 @@
 use crate::config::{RoleArgsConfig, RoleEnvConfig};
 use crate::core::{
-    HolderSummary, IdleAdmissionRequest, MemoryPressure, PriorityClass, QosTier, SlotRole,
-    ThermalState,
+    HolderStallState, HolderSummary, IdleAdmissionRequest, JobProvenance, MemoryPressure,
+    PriorityClass, QosTier, SlotRole, ThermalState, WorkerVisibility,
 };
-use crate::epoch::{collect_ancestors, resolve_task_epoch_from_ancestors};
+use crate::epoch::{
+    ProcessAncestor, collect_ancestors, resolve_initiator_from_ancestors,
+    resolve_task_epoch_from_ancestors,
+};
 use crate::idle::HumanIdleReading;
-use crate::paths::GatePaths;
+use crate::paths::{GatePaths, resolve_repo_root};
 use crate::protocol::{ClientRequest, ServerMessage, StatusSnapshot};
-use crate::shim::{merge_jobserver_flag, resolve_role_args, resolve_role_env};
+use crate::shim::{
+    extract_tool_and_subcommand, merge_jobserver_flag, resolve_role_args, resolve_role_env,
+};
 use crate::telemetry::now_ms;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -38,6 +43,49 @@ pub const ENV_CLASS: &str = "FLOODGATE_CLASS";
 pub const ENV_TASK_EPOCH: &str = "FLOODGATE_TASK_EPOCH";
 /// Optional override for the `taskpolicy` binary path (primarily for testing).
 pub const ENV_TASKPOLICY_BIN: &str = "FLOODGATE_TASKPOLICY_BIN";
+/// Optional short label or session identifier attached to job provenance (`<= 128` bytes).
+pub const ENV_LABEL: &str = "FLOODGATE_LABEL";
+
+const MAX_LABEL_BYTES: usize = 128;
+
+fn read_optional_label() -> Option<String> {
+    let raw = env::var(ENV_LABEL).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut end = trimmed.len().min(MAX_LABEL_BYTES);
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(trimmed[..end].to_string())
+}
+
+fn build_job_provenance(
+    command: &[String],
+    arg0: Option<&str>,
+    ancestors: &[ProcessAncestor],
+    stop_list: &[String],
+) -> JobProvenance {
+    let cwd_path = env::current_dir().ok();
+    let repo_root = cwd_path
+        .as_deref()
+        .and_then(resolve_repo_root)
+        .map(|p| p.to_string_lossy().into_owned());
+    let cwd = cwd_path.map(|p| p.to_string_lossy().into_owned());
+    let (tool, subcommand) = extract_tool_and_subcommand(command, arg0);
+    let initiator = resolve_initiator_from_ancestors(ancestors, stop_list);
+    let label = read_optional_label();
+
+    JobProvenance {
+        cwd,
+        repo_root,
+        tool,
+        subcommand,
+        initiator,
+        label,
+    }
+}
 
 /// Exit code returned by macOS `/usr/sbin/taskpolicy -b` when `setpriority()` fails with `EPERM`
 /// inside `sandbox-exec` (sysexits `EX_SOFTWARE`).
@@ -122,7 +170,19 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
             require_ac: opts.require_ac,
             headless_is_idle: opts.headless_is_idle,
         };
-        return match try_acquire_idle_slot(&opts.socket_path, &command_summary, &idle_req) {
+        let ancestors = collect_ancestors(std::process::id());
+        let provenance = build_job_provenance(
+            &opts.command,
+            opts.arg0.as_deref(),
+            &ancestors,
+            &opts.ancestor_stop_list,
+        );
+        return match try_acquire_idle_slot(
+            &opts.socket_path,
+            &command_summary,
+            &idle_req,
+            provenance,
+        ) {
             Ok(IdleAcquireOutcome::Granted(mut stream, slot_id, qos)) => {
                 let status_code = spawn_and_forward_signals(
                     &opts.command,
@@ -171,6 +231,12 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
         .map(|a| a.pid)
         .filter(|&pid| pid > 1)
         .collect();
+    let provenance = build_job_provenance(
+        &opts.command,
+        opts.arg0.as_deref(),
+        &ancestors,
+        &opts.ancestor_stop_list,
+    );
 
     let (
         mut held_stream,
@@ -187,6 +253,7 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
         resolved_epoch_ms,
         opts.allow_backfill,
         ancestor_pids,
+        provenance,
     ) {
         Ok(AcquireOutcome::Granted(acquired)) => {
             let role_str = match acquired.role {
@@ -312,6 +379,7 @@ fn try_acquire_idle_slot(
     socket_path: &Path,
     command_summary: &str,
     idle_req: &IdleAdmissionRequest,
+    provenance: JobProvenance,
 ) -> io::Result<IdleAcquireOutcome> {
     let mut stream = UnixStream::connect(socket_path)?;
     let req = ClientRequest::TryAcquireIdle {
@@ -320,6 +388,7 @@ fn try_acquire_idle_slot(
         min_human_idle_ms: idle_req.min_human_idle_ms,
         require_ac: idle_req.require_ac,
         headless_is_idle: idle_req.headless_is_idle,
+        provenance,
     };
     let mut encoded =
         serde_json::to_string(&req).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -371,6 +440,7 @@ fn acquire_slot(
     task_epoch_ms: u64,
     allow_backfill: bool,
     ancestor_pids: Vec<u32>,
+    provenance: JobProvenance,
 ) -> io::Result<AcquireOutcome> {
     let mut stream = UnixStream::connect(socket_path)?;
     let req = ClientRequest::Acquire {
@@ -380,6 +450,7 @@ fn acquire_slot(
         task_epoch_ms: Some(task_epoch_ms),
         allow_backfill,
         ancestor_pids,
+        provenance,
     };
     let mut encoded =
         serde_json::to_string(&req).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -438,6 +509,7 @@ fn acquire_slot(
                 thermal_state,
                 holders,
                 estimated_wait_ms,
+                ..
             } => {
                 let notice = format_queued_notice(
                     position,
@@ -835,8 +907,35 @@ pub fn format_status(read: &DaemonStatusRead, json: bool) -> io::Result<String> 
                             / 1000,
                     );
                     let cmd = truncate_command(&holder.command, 72);
+                    let mut tags = Vec::new();
+                    if let Some(loc) = holder.provenance.location_key() {
+                        let short = Path::new(loc)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(loc);
+                        tags.push(short.to_string());
+                    }
+                    if let Some(ref init) = holder.provenance.initiator {
+                        tags.push(format!("by {init}"));
+                    }
+                    if holder.health.worker_visibility == WorkerVisibility::OpaqueWorker {
+                        tags.push("opaque".to_string());
+                    } else if let Some(cpu) = holder.health.cpu_pct {
+                        tags.push(format!("cpu {cpu:.1}%"));
+                    }
+                    if let Some(rss) = holder.health.rss_bytes {
+                        tags.push(format!("rss {:.0}MiB", rss as f64 / (1024.0 * 1024.0)));
+                    }
+                    if matches!(holder.health.stall_state, HolderStallState::Stalled { .. }) {
+                        tags.push("STALLED".to_string());
+                    }
+                    let meta = if tags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", tags.join(", "))
+                    };
                     out.push_str(&format!(
-                        "\n    - [{}/{}/{}] pid {} ({elapsed}): {cmd}",
+                        "\n    - [{}/{}/{}] pid {} ({elapsed}){meta}: {cmd}",
                         holder.role, holder.qos, holder.priority_class, holder.pid
                     ));
                 }
@@ -855,8 +954,24 @@ pub fn format_status(read: &DaemonStatusRead, json: bool) -> io::Result<String> 
                         s.telemetry.timestamp_ms.saturating_sub(req.enqueued_at_ms) / 1000,
                     );
                     let cmd = truncate_command(&req.command, 72);
+                    let mut tags = Vec::new();
+                    if let Some(blocked) = req.blocked_by {
+                        tags.push(blocked.to_string());
+                    }
+                    if let Some(loc) = req.provenance.location_key() {
+                        let short = Path::new(loc)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or(loc);
+                        tags.push(short.to_string());
+                    }
+                    let meta = if tags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" [{}]", tags.join(", "))
+                    };
                     out.push_str(&format!(
-                        "\n    {}. [{}] waiting {waited}: {cmd}",
+                        "\n    {}. [{}] waiting {waited}{meta}: {cmd}",
                         idx + 1,
                         req.priority_class
                     ));
@@ -982,6 +1097,7 @@ mod tests {
             priority_class: PriorityClass::Normal,
             command: "nix build --out-link /tmp/devenv-shell .#devShells".to_string(),
             elapsed_ms: (60 + 44) * 60 * 1_000,
+            provenance: JobProvenance::default(),
         }];
         let line = format_queued_notice(
             1,
@@ -1031,6 +1147,7 @@ mod tests {
                     task_epoch_ms: 100_000,
                     child_pid: None,
                     fifo_path: None,
+                    ..Holder::default()
                 }],
                 queue: vec![
                     QueuedRequest {
@@ -1041,6 +1158,7 @@ mod tests {
                         priority_class: PriorityClass::Interactive,
                         task_epoch_ms: 190_000,
                         allow_backfill: false,
+                        ..QueuedRequest::default()
                     },
                     QueuedRequest {
                         id: 74,
@@ -1050,6 +1168,7 @@ mod tests {
                         priority_class: PriorityClass::Batch,
                         task_epoch_ms: 140_000,
                         allow_backfill: false,
+                        ..QueuedRequest::default()
                     },
                 ],
             },

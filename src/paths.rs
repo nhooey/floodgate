@@ -1,3 +1,4 @@
+use crate::core::resolve_repo_root_with;
 use std::env;
 use std::fs;
 use std::io;
@@ -60,6 +61,12 @@ impl GatePaths {
             .unwrap_or_else(|| Path::new("/tmp"))
             .join(format!("slot-{slot_id}.fifo"))
     }
+}
+
+/// Walk parent directories upward from `cwd` to locate the nearest repository root containing
+/// a `.git` directory or linked-worktree `.git` file, without spawning `git`.
+pub fn resolve_repo_root(cwd: &Path) -> Option<PathBuf> {
+    resolve_repo_root_with(cwd, |dir| dir.join(".git").exists())
 }
 
 /// Ensure a runtime directory exists with owner-only `0700` permissions.
