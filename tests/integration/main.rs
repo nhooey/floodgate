@@ -2,6 +2,7 @@ mod admission;
 mod async_daemon;
 mod backfill;
 mod cli;
+mod events;
 mod fifo;
 mod idle;
 mod priority;

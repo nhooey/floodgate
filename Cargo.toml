@@ -6,9 +6,12 @@ description = "macOS-aware resource coordination daemon (GNU Make 4.4 FIFO jobse
 license = "MIT"
 
 [dependencies]
+cel = { version = "0.16", features = ["chrono"] }
+chrono = { version = "0.4", default-features = false }
 clap = { version = "4", features = ["derive", "env"] }
 cli-plugin-config = { git = "https://github.com/nhooey/cli-plugins.git", rev = "b8ffa636dbb56dbc5310b3fee96032c690c52a1d" }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+glob-match = "0.2"
 humantime = "2"
 humantime-serde = "1"
 libc = "0.2"

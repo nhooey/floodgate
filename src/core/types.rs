@@ -942,6 +942,26 @@ impl Default for HealthPolicyConfig {
     }
 }
 
+/// Runtime policy for the daemon event ring buffer, subscriber cap, and threshold alerts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventsPolicyConfig {
+    pub ring_capacity: usize,
+    pub max_subscribers: usize,
+    pub queue_wait_exceeded_after_ms: u64,
+    pub queue_depth_threshold: usize,
+}
+
+impl Default for EventsPolicyConfig {
+    fn default() -> Self {
+        Self {
+            ring_capacity: 256,
+            max_subscribers: 32,
+            queue_wait_exceeded_after_ms: 30_000,
+            queue_depth_threshold: 5,
+        }
+    }
+}
+
 /// Policy configuration for the EWMA hysteresis controller and resource budgeter.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PolicyConfig {
@@ -956,6 +976,8 @@ pub struct PolicyConfig {
     pub backfill: BackfillPolicyConfig,
     #[serde(default)]
     pub health: HealthPolicyConfig,
+    #[serde(default)]
+    pub events: EventsPolicyConfig,
 }
 
 impl Default for PolicyConfig {
@@ -971,6 +993,7 @@ impl Default for PolicyConfig {
             priority: PriorityPolicyConfig::default(),
             backfill: BackfillPolicyConfig::default(),
             health: HealthPolicyConfig::default(),
+            events: EventsPolicyConfig::default(),
         }
     }
 }
