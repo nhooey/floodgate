@@ -956,7 +956,7 @@ impl Default for EventsPolicyConfig {
         Self {
             ring_capacity: 256,
             max_subscribers: 32,
-            queue_wait_exceeded_after_ms: 30_000,
+            queue_wait_exceeded_after_ms: 2 * 60 * 1_000,
             queue_depth_threshold: 5,
         }
     }

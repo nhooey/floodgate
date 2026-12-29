@@ -20,8 +20,7 @@ fn subscribe_cli_once_jsonl_filters_slot_released_wait_and_duration() {
         start_test_daemon_with_policy(&tmp, telemetry, policy, Duration::from_millis(50));
     let bin = env!("CARGO_BIN_EXE_floodgate");
 
-    let query =
-        r#"kind == "slot.released" && duration < duration("500ms") && wait > duration("100ms")"#;
+    let query = r#"kind == "slot.released" && exit_code == 0 && duration < duration("500ms") && wait > duration("100ms")"#;
     let subscriber = Command::new(bin)
         .env_remove("FLOODGATE_ACTIVE")
         .args([
@@ -67,8 +66,41 @@ fn subscribe_cli_once_jsonl_filters_slot_released_wait_and_duration() {
         .expect("run non-matching command");
     assert!(fast_no_wait.success());
 
-    // 2. Occupy the single slot for 220ms, queue a fast command (`true`) behind it so it waits
-    //    > 100ms and executes in < 500ms, then release the holder.
+    // 2. Fast-failing command (`false`) that waits > 100ms must NOT match `exit_code == 0`.
+    let mut fail_blocker = TestClient::connect_and_acquire(&paths.socket_path, "fail-blocker");
+    assert!(matches!(
+        fail_blocker.wait_for_grant(),
+        ServerMessage::Granted { .. }
+    ));
+    let socket_fail = paths.socket_path.clone();
+    let status_fail = paths.status_file.clone();
+    let fifo_fail = paths.jobserver_fifo.clone();
+    let queued_fail_thread = thread::spawn(move || {
+        Command::new(bin)
+            .env_remove("FLOODGATE_ACTIVE")
+            .args([
+                "--socket",
+                socket_fail.to_str().unwrap(),
+                "--status-file",
+                status_fail.to_str().unwrap(),
+                "--jobserver-fifo",
+                fifo_fail.to_str().unwrap(),
+                "run",
+                "--no-taskpolicy",
+                "--",
+                "false",
+            ])
+            .status()
+            .expect("run queued failing command")
+    });
+    wait_for_status(&handle, &paths, |s| s.heavy_slots.queued == 1);
+    thread::sleep(Duration::from_millis(160));
+    drop(fail_blocker);
+    let fail_status = queued_fail_thread.join().unwrap();
+    assert!(!fail_status.success());
+
+    // 3. Occupy the single slot for 160ms, queue a fast succeeding command (`true`) behind it so
+    //    it waits > 100ms, exits 0, and executes in < 500ms, then release the holder.
     let mut blocker = TestClient::connect_and_acquire(&paths.socket_path, "blocker-holder");
     assert!(matches!(
         blocker.wait_for_grant(),
@@ -123,6 +155,7 @@ fn subscribe_cli_once_jsonl_filters_slot_released_wait_and_duration() {
         GateEventPayload::SlotReleased {
             wait_ms,
             duration_ms,
+            exit_code,
             command,
             ..
         } => {
@@ -131,6 +164,7 @@ fn subscribe_cli_once_jsonl_filters_slot_released_wait_and_duration() {
                 duration_ms < 500,
                 "expected duration_ms < 500, got {duration_ms}"
             );
+            assert_eq!(exit_code, Some(0), "expected exit_code Some(0)");
             assert!(command.contains("true"), "command={command}");
         }
         other => panic!("expected SlotReleased, got {other:?}"),

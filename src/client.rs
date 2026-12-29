@@ -198,6 +198,7 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
                     }),
                     Some(&mut stream),
                 )?;
+                report_exit_status(&mut stream, status_code);
                 drop(stream);
                 Ok(status_code)
             }
@@ -370,6 +371,11 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
         }),
         held_stream.as_mut(),
     )?;
+    // Report child exit code before dropping the Unix socket so `slot.released` events can
+    // distinguish fast failures from misclassified lightweight commands.
+    if let Some(stream) = held_stream.as_mut() {
+        report_exit_status(stream, status_code);
+    }
     // Explicitly keep the Unix socket open until the child exits so SIGKILL releases immediately.
     drop(held_stream);
     Ok(status_code)
@@ -624,13 +630,20 @@ fn apply_slot_env(cmd: &mut Command, slot_env: Option<&SlotEnv<'_>>) {
     }
 }
 
-fn report_child_pid(stream: &mut UnixStream, pid: u32) {
-    let req = ClientRequest::ReportChildPid { pid };
-    if let Ok(mut encoded) = serde_json::to_string(&req) {
+fn send_best_effort_request(stream: &mut UnixStream, req: &ClientRequest) {
+    if let Ok(mut encoded) = serde_json::to_string(req) {
         encoded.push('\n');
         let _ = stream.write_all(encoded.as_bytes());
         let _ = stream.flush();
     }
+}
+
+fn report_child_pid(stream: &mut UnixStream, pid: u32) {
+    send_best_effort_request(stream, &ClientRequest::ReportChildPid { pid });
+}
+
+fn report_exit_status(stream: &mut UnixStream, exit_code: i32) {
+    send_best_effort_request(stream, &ClientRequest::ReportExitStatus { exit_code });
 }
 
 fn spawn_and_forward_signals(
@@ -901,11 +914,15 @@ pub fn format_domain_event(event: &GateDomainEvent) -> String {
             command,
             wait_ms,
             duration_ms,
+            exit_code,
             ..
-        } => format!(
-            "slot={slot_id} pid={pid} [{role}/{priority_class}] wait={wait_ms}ms dur={duration_ms}ms: {}",
-            truncate_command(command, 64)
-        ),
+        } => {
+            let exit_suffix = exit_code.map_or_else(String::new, |code| format!(" exit={code}"));
+            format!(
+                "slot={slot_id} pid={pid} [{role}/{priority_class}] wait={wait_ms}ms dur={duration_ms}ms{exit_suffix}: {}",
+                truncate_command(command, 64)
+            )
+        }
         GateEventPayload::SlotReentrant {
             pid,
             ancestor_slot_id,

@@ -70,6 +70,8 @@ pub enum GateEventPayload {
         wait_ms: u64,
         duration_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        exit_code: Option<i32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         peak_rss_bytes: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cpu_ms: Option<u64>,
@@ -564,6 +566,7 @@ mod tests {
                 command: "cargo test".to_string(),
                 wait_ms: 250,
                 duration_ms: 120,
+                exit_code: Some(0),
                 peak_rss_bytes: Some(64 * 1024 * 1024),
                 cpu_ms: Some(90),
                 provenance: JobProvenance {
@@ -578,6 +581,7 @@ mod tests {
         assert_eq!(v["seq"], 7);
         assert_eq!(v["kind"], "slot.released");
         assert_eq!(v["duration_ms"], 120);
+        assert_eq!(v["exit_code"], 0);
         assert_eq!(v["provenance"]["tool"], "cargo");
 
         let roundtrip: GateDomainEvent = serde_json::from_value(v).unwrap();

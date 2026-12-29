@@ -36,6 +36,9 @@ pub enum ClientRequest {
     ReportChildPid {
         pid: u32,
     },
+    ReportExitStatus {
+        exit_code: i32,
+    },
     TryAcquireIdle {
         pid: u32,
         command: String,

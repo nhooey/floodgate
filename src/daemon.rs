@@ -92,6 +92,7 @@ enum DaemonCommand {
     },
     Release {
         client_id: u64,
+        exit_code: Option<i32>,
     },
     SetCap {
         heavy_slots: Option<usize>,
@@ -768,7 +769,10 @@ impl DaemonActor {
                 };
                 (Vec::new(), Some((reply, msg)))
             }
-            DaemonCommand::Release { client_id } => {
+            DaemonCommand::Release {
+                client_id,
+                exit_code,
+            } => {
                 self.clients.remove(&client_id);
                 self.slot_fifos.remove(&client_id);
                 let released_holder = self
@@ -818,6 +822,7 @@ impl DaemonActor {
                             command: holder.command,
                             wait_ms: holder.health.wait_ms,
                             duration_ms: ts_ms.saturating_sub(holder.acquired_at_ms),
+                            exit_code,
                             peak_rss_bytes: holder.health.peak_rss_bytes,
                             cpu_ms: holder.health.last_cpu_sample.map(|(_, ns)| ns / 1_000_000),
                             provenance: holder.provenance,
@@ -1868,7 +1873,12 @@ async fn handle_client_connection_async(
             let granted = matches!(msg, ServerMessage::Granted { .. });
             if send_json_line_async(&mut framed, &msg).await.is_err() {
                 if granted {
-                    let _ = tx.send(DaemonCommand::Release { client_id }).await;
+                    let _ = tx
+                        .send(DaemonCommand::Release {
+                            client_id,
+                            exit_code: None,
+                        })
+                        .await;
                 }
                 return;
             }
@@ -1877,23 +1887,35 @@ async fn handle_client_connection_async(
             }
 
             // Hold the single-flight idle lease until client EOF (clean exit or SIGKILL).
+            let mut exit_code: Option<i32> = None;
             loop {
                 tokio::select! {
                     () = shutdown.cancelled() => break,
                     frame = framed.next() => match frame {
-                        Some(Ok(_)) => continue,
+                        Some(Ok(follow_up)) => {
+                            if let Ok(ClientRequest::ReportExitStatus { exit_code: code }) =
+                                serde_json::from_str::<ClientRequest>(follow_up.trim())
+                            {
+                                exit_code = Some(code);
+                            }
+                        }
                         Some(Err(_)) | None => break,
                     }
                 }
             }
 
-            let _ = tx.send(DaemonCommand::Release { client_id }).await;
+            let _ = tx
+                .send(DaemonCommand::Release {
+                    client_id,
+                    exit_code,
+                })
+                .await;
         }
-        ClientRequest::ReportChildPid { .. } => {
+        ClientRequest::ReportChildPid { .. } | ClientRequest::ReportExitStatus { .. } => {
             let _ = send_json_line_async(
                 &mut framed,
                 &ServerMessage::Error {
-                    message: "report_child_pid must follow acquire on the same connection"
+                    message: "follow-up status reports must follow acquire on the same connection"
                         .to_string(),
                 },
             )
@@ -2109,9 +2131,10 @@ async fn handle_client_connection_async(
 
             // Multiplex the lossless admission decision (`Granted` / `Reentrant` / `Denied`),
             // bounded advisory `Queued` updates (stopped once admitted), and inbound follow-ups
-            // (`ReportChildPid`) until client EOF (clean exit or SIGKILL).
+            // (`ReportChildPid`, `ReportExitStatus`) until client EOF (clean exit or SIGKILL).
             let mut decision_rx = Some(decision_rx);
             let mut admitted = false;
+            let mut exit_code: Option<i32> = None;
             loop {
                 tokio::select! {
                     () = shutdown.cancelled() => break,
@@ -2152,15 +2175,19 @@ async fn handle_client_connection_async(
                     },
                     frame = framed.next() => match frame {
                         Some(Ok(follow_up)) => {
-                            if let Ok(ClientRequest::ReportChildPid { pid: child_pid }) =
-                                serde_json::from_str::<ClientRequest>(follow_up.trim())
-                            {
-                                let _ = tx
-                                    .send(DaemonCommand::ReportChildPid {
-                                        client_id,
-                                        child_pid,
-                                    })
-                                    .await;
+                            match serde_json::from_str::<ClientRequest>(follow_up.trim()) {
+                                Ok(ClientRequest::ReportChildPid { pid: child_pid }) => {
+                                    let _ = tx
+                                        .send(DaemonCommand::ReportChildPid {
+                                            client_id,
+                                            child_pid,
+                                        })
+                                        .await;
+                                }
+                                Ok(ClientRequest::ReportExitStatus { exit_code: code }) => {
+                                    exit_code = Some(code);
+                                }
+                                _ => {}
                             }
                         }
                         Some(Err(LinesCodecError::MaxLineLengthExceeded)) => {
@@ -2178,7 +2205,12 @@ async fn handle_client_connection_async(
                 }
             }
 
-            let _ = tx.send(DaemonCommand::Release { client_id }).await;
+            let _ = tx
+                .send(DaemonCommand::Release {
+                    client_id,
+                    exit_code,
+                })
+                .await;
         }
     }
 }

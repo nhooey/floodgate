@@ -888,19 +888,19 @@ impl Default for HealthSection {
 }
 
 fn default_event_ring_capacity() -> usize {
-    256
+    EventsPolicyConfig::default().ring_capacity
 }
 
 fn default_max_subscribers() -> usize {
-    32
+    EventsPolicyConfig::default().max_subscribers
 }
 
 fn default_queue_wait_exceeded_after() -> Duration {
-    Duration::from_secs(30)
+    Duration::from_millis(EventsPolicyConfig::default().queue_wait_exceeded_after_ms)
 }
 
 fn default_queue_depth_threshold() -> usize {
-    5
+    EventsPolicyConfig::default().queue_depth_threshold
 }
 
 /// Configuration for the daemon event ring buffer, subscriber cap, and alert thresholds.

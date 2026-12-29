@@ -116,6 +116,14 @@ impl MaintenanceHarness {
 
     fn drain_cmd(&self) -> Command {
         let mut cmd = Command::new(MAINT_BIN);
+        for var in [
+            "FLOODGATE_ACTIVE",
+            "FLOODGATE_SLOT_ID",
+            "FLOODGATE_ROLE",
+            "FLOODGATE_TASK_EPOCH_MS",
+        ] {
+            cmd.env_remove(var);
+        }
         cmd.args([
             "--config",
             self.config_path.to_str().unwrap(),
@@ -372,7 +380,16 @@ fn cli_drain_halts_mid_pass_when_human_returns_between_tasks() {
 fn outer_floodgate_idle_invokes_idle_maintenance_drain_inside_gate() {
     let harness = MaintenanceHarness::start("drain-tasks.yaml", "outer.log");
 
-    let out = Command::new(GATE_BIN)
+    let mut out_cmd = Command::new(GATE_BIN);
+    for var in [
+        "FLOODGATE_ACTIVE",
+        "FLOODGATE_SLOT_ID",
+        "FLOODGATE_ROLE",
+        "FLOODGATE_TASK_EPOCH_MS",
+    ] {
+        out_cmd.env_remove(var);
+    }
+    let out = out_cmd
         .args([
             "--socket",
             harness.paths.socket_path.to_str().unwrap(),

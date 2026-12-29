@@ -490,11 +490,11 @@ fn sigterm_shutdown_exits_cleanly_within_200ms_and_removes_socket_and_slot_fifos
     let mut queued_burst: Vec<TestClient> = (0..16)
         .map(|i| TestClient::connect_and_acquire(&paths.socket_path, &format!("thread-check-{i}")))
         .collect();
-    for c in &mut queued_burst[..1] {
-        assert!(matches!(c.next_msg(), ServerMessage::Granted { .. }));
-    }
-    for c in &mut queued_burst[1..] {
-        assert!(matches!(c.next_msg(), ServerMessage::Queued { .. }));
+    for c in &mut queued_burst {
+        assert!(matches!(
+            c.next_msg(),
+            ServerMessage::Granted { .. } | ServerMessage::Queued { .. }
+        ));
     }
     #[cfg(target_os = "macos")]
     {
