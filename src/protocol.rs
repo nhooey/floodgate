@@ -24,6 +24,10 @@ pub enum ClientRequest {
         task_epoch_ms: Option<u64>,
         #[serde(default = "default_true")]
         allow_backfill: bool,
+        /// Strictly proper ancestor PIDs (> 1) of the requesting process for deadlock-free
+        /// process-tree re-entrancy detection when an intermediate child strips env vars.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ancestor_pids: Vec<u32>,
     },
     ReportChildPid {
         pid: u32,
@@ -75,6 +79,12 @@ pub enum ServerMessage {
         jobserver_fifo: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fifo_tokens: Option<usize>,
+    },
+    /// Requestor is a process-tree descendant of an active slot holder (e.g. an intermediate
+    /// wrapper stripped `RESOURCE_GATE_ACTIVE`): proceed immediately without consuming a slot.
+    Reentrant {
+        ancestor_slot_id: u64,
+        ancestor_pid: u32,
     },
     Denied {
         reason: String,
