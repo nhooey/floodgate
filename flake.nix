@@ -1,5 +1,5 @@
 {
-  description = "resource-gate: macOS-aware resource coordination daemon and heavy-command gate CLI";
+  description = "floodgate: macOS-aware resource coordination daemon and heavy-command gate CLI";
 
   inputs = {
     # Rolling unstable for current Rust toolchain and macOS SDK crates.
@@ -55,16 +55,16 @@
               pkgs,
               tools,
               package ? self.packages.${pkgs.stdenv.hostPlatform.system}.default,
-              name ? "resource-gate-shims",
+              name ? "floodgate-shims",
             }:
             assert builtins.isList tools;
             pkgs.linkFarm name (
               map (
                 tool:
-                assert builtins.isString tool && tool != "" && tool != "resource-gate";
+                assert builtins.isString tool && tool != "" && tool != "floodgate";
                 {
                   name = "bin/${tool}";
-                  path = "${package}/bin/resource-gate";
+                  path = "${package}/bin/floodgate";
                 }
               ) tools
             );
@@ -99,7 +99,7 @@
               ;
           };
 
-          resource-gate = craneChecks.package;
+          floodgate = craneChecks.package;
           idle-maintenance =
             pkgs.runCommand "idle-maintenance"
               {
@@ -107,13 +107,13 @@
               }
               ''
                 mkdir -p $out/bin
-                ln -s ${resource-gate}/bin/idle-maintenance $out/bin/idle-maintenance
+                ln -s ${floodgate}/bin/idle-maintenance $out/bin/idle-maintenance
               '';
         in
         {
           packages = {
-            inherit resource-gate idle-maintenance;
-            default = resource-gate;
+            inherit floodgate idle-maintenance;
+            default = floodgate;
           };
         };
     };

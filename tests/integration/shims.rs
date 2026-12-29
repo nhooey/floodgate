@@ -1,6 +1,6 @@
 use crate::support::{FakeTelemetry, TestClient, start_test_daemon, wait_for_status};
-use resource_gate::core::PriorityClass;
-use resource_gate::protocol::ServerMessage;
+use floodgate::core::PriorityClass;
+use floodgate::protocol::ServerMessage;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::process::{Command, Stdio};
@@ -14,7 +14,7 @@ fn shim_fast_path_passthrough_skips_daemon_and_preserves_argv0() {
     fs::create_dir_all(&shim_dir).unwrap();
     fs::create_dir_all(&real_dir).unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_resource-gate");
+    let bin = env!("CARGO_BIN_EXE_floodgate");
     let shim_link = shim_dir.join("faketool");
     symlink(bin, &shim_link).unwrap();
 
@@ -31,14 +31,14 @@ fn shim_fast_path_passthrough_skips_daemon_and_preserves_argv0() {
 
     let path_env = std::env::join_paths([&shim_dir, &real_dir]).unwrap();
 
-    // 1. RESOURCE_GATE_ACTIVE=1 bypasses config & daemon immediately.
+    // 1. FLOODGATE_ACTIVE=1 bypasses config & daemon immediately.
     let active_out = Command::new(&shim_link)
         .env("PATH", &path_env)
-        .env("RESOURCE_GATE_ACTIVE", "1")
-        .env_remove("RESOURCE_GATE_DISABLE")
+        .env("FLOODGATE_ACTIVE", "1")
+        .env_remove("FLOODGATE_DISABLE")
         .args(["build", "--release"])
         .output()
-        .expect("run shim with RESOURCE_GATE_ACTIVE=1");
+        .expect("run shim with FLOODGATE_ACTIVE=1");
     assert!(active_out.status.success());
     assert!(
         active_out.stderr.is_empty(),
@@ -53,14 +53,14 @@ fn shim_fast_path_passthrough_skips_daemon_and_preserves_argv0() {
         )
     );
 
-    // 2. RESOURCE_GATE_DISABLE=1 bypasses config & daemon immediately.
+    // 2. FLOODGATE_DISABLE=1 bypasses config & daemon immediately.
     let disabled_out = Command::new(&shim_link)
         .env("PATH", &path_env)
-        .env_remove("RESOURCE_GATE_ACTIVE")
-        .env("RESOURCE_GATE_DISABLE", "1")
+        .env_remove("FLOODGATE_ACTIVE")
+        .env("FLOODGATE_DISABLE", "1")
         .args(["build"])
         .output()
-        .expect("run shim with RESOURCE_GATE_DISABLE=1");
+        .expect("run shim with FLOODGATE_DISABLE=1");
     assert!(disabled_out.status.success());
     assert!(disabled_out.stderr.is_empty());
     assert_eq!(
@@ -71,8 +71,8 @@ fn shim_fast_path_passthrough_skips_daemon_and_preserves_argv0() {
     // 3. Non-matching subcommand passes through with zero daemon IPC (no daemon running).
     let non_heavy_out = Command::new(bin)
         .env("PATH", &path_env)
-        .env_remove("RESOURCE_GATE_ACTIVE")
-        .env_remove("RESOURCE_GATE_DISABLE")
+        .env_remove("FLOODGATE_ACTIVE")
+        .env_remove("FLOODGATE_DISABLE")
         .args([
             "--config",
             cfg_path.to_str().unwrap(),
@@ -98,7 +98,7 @@ fn shim_fast_path_passthrough_skips_daemon_and_preserves_argv0() {
     let loop_only_path = std::env::join_paths([&shim_dir]).unwrap();
     let loop_out = Command::new(&shim_link)
         .env("PATH", &loop_only_path)
-        .env("RESOURCE_GATE_ACTIVE", "1")
+        .env("FLOODGATE_ACTIVE", "1")
         .args(["--version"])
         .output()
         .expect("run shim with loop-only PATH");
@@ -117,7 +117,7 @@ fn shim_gated_execution_acquires_slot_expands_slots_and_injects_jobserver() {
     fs::create_dir_all(&shim_dir).unwrap();
     fs::create_dir_all(&real_dir).unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_resource-gate");
+    let bin = env!("CARGO_BIN_EXE_floodgate");
     let cargo_shim = shim_dir.join("fakecargo");
     symlink(bin, &cargo_shim).unwrap();
 
@@ -136,16 +136,16 @@ fn shim_gated_execution_acquires_slot_expands_slots_and_injects_jobserver() {
 
     let path_env = std::env::join_paths([&shim_dir, &real_dir]).unwrap();
 
-    // 1. Explicit `resource-gate shim fakecargo -- +nightly test` gates via daemon,
+    // 1. Explicit `floodgate shim fakecargo -- +nightly test` gates via daemon,
     // expands ${SLOTS}, unsets CARGO_BUILD_JOBS, injects MAKEFLAGS, and appends args_by_role.
     let cargo_out = Command::new(bin)
         .env("PATH", &path_env)
-        .env_remove("RESOURCE_GATE_ACTIVE")
-        .env_remove("RESOURCE_GATE_DISABLE")
+        .env_remove("FLOODGATE_ACTIVE")
+        .env_remove("FLOODGATE_DISABLE")
         .env_remove("MAKEFLAGS")
         .env_remove("CARGO_MAKEFLAGS")
         .env("CARGO_BUILD_JOBS", "99")
-        .env("RESOURCE_GATE_NO_TASKPOLICY", "1")
+        .env("FLOODGATE_NO_TASKPOLICY", "1")
         .args([
             "--config",
             cfg_path.to_str().unwrap(),
@@ -189,11 +189,11 @@ fn shim_gated_execution_acquires_slot_expands_slots_and_injects_jobserver() {
     // 2. Flag-skipping multi-word match (`--option k v flake check`) with inject_jobserver: false.
     let nix_out = Command::new(bin)
         .env("PATH", &path_env)
-        .env_remove("RESOURCE_GATE_ACTIVE")
-        .env_remove("RESOURCE_GATE_DISABLE")
+        .env_remove("FLOODGATE_ACTIVE")
+        .env_remove("FLOODGATE_DISABLE")
         .env_remove("MAKEFLAGS")
         .env_remove("CARGO_MAKEFLAGS")
-        .env("RESOURCE_GATE_NO_TASKPOLICY", "1")
+        .env("FLOODGATE_NO_TASKPOLICY", "1")
         .args([
             "--config",
             cfg_path.to_str().unwrap(),
@@ -226,20 +226,20 @@ fn shim_gated_execution_acquires_slot_expands_slots_and_injects_jobserver() {
     );
 
     // 3. Multi-call symlink dispatch (`fakecargo build`) discovers config via XDG_CONFIG_HOME
-    // and gates via daemon paths from RESOURCE_GATE_* env vars.
-    let xdg_cfg_dir = tmp.path().join("xdg/resource-gate");
+    // and gates via daemon paths from FLOODGATE_* env vars.
+    let xdg_cfg_dir = tmp.path().join("xdg/floodgate");
     fs::create_dir_all(&xdg_cfg_dir).unwrap();
     fs::copy(&cfg_path, xdg_cfg_dir.join("config.yaml")).unwrap();
 
     let symlink_out = Command::new(&cargo_shim)
         .env("PATH", &path_env)
         .env("XDG_CONFIG_HOME", tmp.path().join("xdg"))
-        .env("RESOURCE_GATE_SOCKET", &paths.socket_path)
-        .env("RESOURCE_GATE_STATUS_FILE", &paths.status_file)
-        .env("RESOURCE_GATE_JOBSERVER_FIFO", &paths.jobserver_fifo)
-        .env("RESOURCE_GATE_NO_TASKPOLICY", "1")
-        .env_remove("RESOURCE_GATE_ACTIVE")
-        .env_remove("RESOURCE_GATE_DISABLE")
+        .env("FLOODGATE_SOCKET", &paths.socket_path)
+        .env("FLOODGATE_STATUS_FILE", &paths.status_file)
+        .env("FLOODGATE_JOBSERVER_FIFO", &paths.jobserver_fifo)
+        .env("FLOODGATE_NO_TASKPOLICY", "1")
+        .env_remove("FLOODGATE_ACTIVE")
+        .env_remove("FLOODGATE_DISABLE")
         .env_remove("MAKEFLAGS")
         .env_remove("CARGO_MAKEFLAGS")
         .args(["build"])
@@ -278,7 +278,7 @@ fn nix_shim_exempts_lightweight_commands_and_demotes_direnv_builds_to_bulk() {
     fs::create_dir_all(&shim_dir).unwrap();
     fs::create_dir_all(&real_dir).unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_resource-gate");
+    let bin = env!("CARGO_BIN_EXE_floodgate");
     let nix_shim = shim_dir.join("nix");
     symlink(bin, &nix_shim).unwrap();
 
@@ -318,9 +318,9 @@ fn nix_shim_exempts_lightweight_commands_and_demotes_direnv_builds_to_bulk() {
     ] {
         let out = Command::new(bin)
             .env("PATH", &path_env)
-            .env_remove("RESOURCE_GATE_ACTIVE")
-            .env_remove("RESOURCE_GATE_DISABLE")
-            .env_remove("RESOURCE_GATE_CLASS")
+            .env_remove("FLOODGATE_ACTIVE")
+            .env_remove("FLOODGATE_DISABLE")
+            .env_remove("FLOODGATE_CLASS")
             .args([
                 "--config",
                 cfg_path.to_str().unwrap(),
@@ -352,7 +352,7 @@ fn nix_shim_exempts_lightweight_commands_and_demotes_direnv_builds_to_bulk() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(
             stdout.contains("active=unset"),
-            "expected direct passthrough without RESOURCE_GATE_ACTIVE, got: {stdout}"
+            "expected direct passthrough without FLOODGATE_ACTIVE, got: {stdout}"
         );
     }
 
@@ -360,10 +360,10 @@ fn nix_shim_exempts_lightweight_commands_and_demotes_direnv_builds_to_bulk() {
     // and reports the active holder on stderr!
     let direnv_child = Command::new(bin)
         .env("PATH", &path_env)
-        .env_remove("RESOURCE_GATE_ACTIVE")
-        .env_remove("RESOURCE_GATE_DISABLE")
-        .env_remove("RESOURCE_GATE_CLASS")
-        .env("RESOURCE_GATE_NO_TASKPOLICY", "1")
+        .env_remove("FLOODGATE_ACTIVE")
+        .env_remove("FLOODGATE_DISABLE")
+        .env_remove("FLOODGATE_CLASS")
+        .env("FLOODGATE_NO_TASKPOLICY", "1")
         .args([
             "--config",
             cfg_path.to_str().unwrap(),
@@ -393,10 +393,10 @@ fn nix_shim_exempts_lightweight_commands_and_demotes_direnv_builds_to_bulk() {
 
     let pr_check = Command::new(bin)
         .env("PATH", &path_env)
-        .env_remove("RESOURCE_GATE_ACTIVE")
-        .env_remove("RESOURCE_GATE_DISABLE")
-        .env("RESOURCE_GATE_CLASS", "interactive")
-        .env("RESOURCE_GATE_NO_TASKPOLICY", "1")
+        .env_remove("FLOODGATE_ACTIVE")
+        .env_remove("FLOODGATE_DISABLE")
+        .env("FLOODGATE_CLASS", "interactive")
+        .env("FLOODGATE_NO_TASKPOLICY", "1")
         .args([
             "--config",
             cfg_path.to_str().unwrap(),

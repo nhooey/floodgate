@@ -1,11 +1,11 @@
 use crate::support::{FakeTelemetry, TestClient, fast_test_policy, test_paths, wait_for_status};
+use floodgate::client::{DaemonStatusRead, EX_TEMPFAIL, format_status};
+use floodgate::core::{PressureState, ThermalState};
+use floodgate::daemon::{DaemonConfig, spawn_daemon_with_idle_telemetry};
+use floodgate::idle::{HumanIdleReading, MockIdleTelemetry, PowerSource};
+use floodgate::protocol::ServerMessage;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
-use resource_gate::client::{DaemonStatusRead, EX_TEMPFAIL, format_status};
-use resource_gate::core::{PressureState, ThermalState};
-use resource_gate::daemon::{DaemonConfig, spawn_daemon_with_idle_telemetry};
-use resource_gate::idle::{HumanIdleReading, MockIdleTelemetry, PowerSource};
-use resource_gate::protocol::ServerMessage;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,7 +28,7 @@ fn idle_class_try_admits_and_denies_all_gates_with_single_flight() {
         spawn_daemon_with_idle_telemetry(config, telemetry.clone(), idle_telemetry.clone())
             .expect("daemon should start");
 
-    let bin = env!("CARGO_BIN_EXE_resource-gate");
+    let bin = env!("CARGO_BIN_EXE_floodgate");
     let run_idle = |extra_args: &[&str], cmd: &[&str]| {
         let mut c = Command::new(bin);
         c.args([
@@ -47,7 +47,7 @@ fn idle_class_try_admits_and_denies_all_gates_with_single_flight() {
         c.args(extra_args);
         c.arg("--");
         c.args(cmd);
-        c.output().expect("run resource-gate idle")
+        c.output().expect("run floodgate idle")
     };
 
     // Status exposes human-idle duration, AC power, and free idle lease.
@@ -207,7 +207,7 @@ fn idle_class_try_admits_and_denies_all_gates_with_single_flight() {
 fn idle_class_try_fails_closed_when_daemon_offline() {
     let tmp = TempDir::new().unwrap();
     let missing_sock = tmp.path().join("missing.sock");
-    let bin = env!("CARGO_BIN_EXE_resource-gate");
+    let bin = env!("CARGO_BIN_EXE_floodgate");
 
     let out = Command::new(bin)
         .args([

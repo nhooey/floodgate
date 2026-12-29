@@ -1,7 +1,7 @@
 use crate::support::{FakeTelemetry, TestClient, start_test_daemon};
-use resource_gate::client::{DaemonStatusRead, read_status};
-use resource_gate::core::PriorityClass;
-use resource_gate::protocol::ServerMessage;
+use floodgate::client::{DaemonStatusRead, read_status};
+use floodgate::core::PriorityClass;
+use floodgate::protocol::ServerMessage;
 use std::process::Command;
 use tempfile::TempDir;
 
@@ -128,12 +128,12 @@ fn cli_env_vars_propagate_priority_class_and_task_epoch() {
     let tmp = TempDir::new().unwrap();
     let tel = FakeTelemetry::nominal();
     let (paths, handle) = start_test_daemon(&tmp, tel, 1);
-    let bin = env!("CARGO_BIN_EXE_resource-gate");
+    let bin = env!("CARGO_BIN_EXE_floodgate");
 
     let out = Command::new(bin)
-        .env_remove("RESOURCE_GATE_ACTIVE")
-        .env("RESOURCE_GATE_CLASS", "batch")
-        .env("RESOURCE_GATE_TASK_EPOCH", "1700000123456")
+        .env_remove("FLOODGATE_ACTIVE")
+        .env("FLOODGATE_CLASS", "batch")
+        .env("FLOODGATE_TASK_EPOCH", "1700000123456")
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -142,7 +142,7 @@ fn cli_env_vars_propagate_priority_class_and_task_epoch() {
             "--",
             "/bin/sh",
             "-c",
-            "printf '%s' \"$RESOURCE_GATE_TASK_EPOCH\"",
+            "printf '%s' \"$FLOODGATE_TASK_EPOCH\"",
         ])
         .output()
         .expect("run with env vars");
@@ -165,10 +165,10 @@ fn bulk_alias_queues_below_normal_and_interactive() {
     let mut holder = TestClient::connect_and_acquire(&paths.socket_path, "holder");
     assert!(matches!(holder.next_msg(), ServerMessage::Granted { .. }));
 
-    let bin = env!("CARGO_BIN_EXE_resource-gate");
+    let bin = env!("CARGO_BIN_EXE_floodgate");
     let bulk_child = Command::new(bin)
-        .env_remove("RESOURCE_GATE_ACTIVE")
-        .env_remove("RESOURCE_GATE_CLASS")
+        .env_remove("FLOODGATE_ACTIVE")
+        .env_remove("FLOODGATE_CLASS")
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),

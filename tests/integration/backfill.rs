@@ -1,11 +1,11 @@
 use crate::support::{FakeTelemetry, TestClient, fast_test_policy, test_paths, wait_for_status};
+use floodgate::core::{PressureState, PriorityClass, QosTier, SlotRole, ThermalState};
+use floodgate::daemon::{DaemonConfig, spawn_daemon, spawn_daemon_with_controllers};
+use floodgate::idle::{MockIdleTelemetry, PowerSource};
+use floodgate::process_tree::{ProcessTreeController, QosSweepResult};
+use floodgate::protocol::ServerMessage;
 use nix::fcntl::{OFlag, open};
 use nix::sys::stat::Mode;
-use resource_gate::core::{PressureState, PriorityClass, QosTier, SlotRole, ThermalState};
-use resource_gate::daemon::{DaemonConfig, spawn_daemon, spawn_daemon_with_controllers};
-use resource_gate::idle::{MockIdleTelemetry, PowerSource};
-use resource_gate::process_tree::{ProcessTreeController, QosSweepResult};
-use resource_gate::protocol::ServerMessage;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -208,7 +208,7 @@ fn per_slot_fifos_backfill_hysteresis_and_live_promotion() {
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_live_backfill_promotion_sets_and_clears_darwin_bg() {
-    use resource_gate::process_tree::is_process_darwin_bg;
+    use floodgate::process_tree::is_process_darwin_bg;
     use std::process::{Command, Stdio};
 
     let tmp = TempDir::new().unwrap();
@@ -239,8 +239,8 @@ fn macos_live_backfill_promotion_sets_and_clears_darwin_bg() {
         }
     ));
 
-    // Spawn a real `resource-gate run` child that lands in backfill slot.
-    let bin = env!("CARGO_BIN_EXE_resource-gate");
+    // Spawn a real `floodgate run` child that lands in backfill slot.
+    let bin = env!("CARGO_BIN_EXE_floodgate");
     let mut backfill_proc = Command::new(bin)
         .args([
             "--socket",
@@ -258,7 +258,7 @@ fn macos_live_backfill_promotion_sets_and_clears_darwin_bg() {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn backfill resource-gate run");
+        .expect("spawn backfill floodgate run");
 
     let st = wait_for_status(&handle, &paths, |s| {
         s.heavy_slots

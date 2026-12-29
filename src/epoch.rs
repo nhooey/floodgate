@@ -32,7 +32,7 @@ pub fn matches_stop_list(comm: &str, stop_list: &[String]) -> bool {
 
 /// Pure three-tier task-epoch resolution:
 ///
-/// 1. Explicit `explicit_epoch_ms` (`--task-epoch` or `RESOURCE_GATE_TASK_EPOCH`) when `Some(ms)`
+/// 1. Explicit `explicit_epoch_ms` (`--task-epoch` or `FLOODGATE_TASK_EPOCH`) when `Some(ms)`
 ///    with `ms > 0`.
 /// 2. Highest ancestor strictly below PID `<= 1` and strictly below any ancestor matching
 ///    `stop_list`, using that ancestor's `start_time_ms`.
@@ -230,7 +230,7 @@ mod tests {
             ProcessAncestor {
                 pid: 500,
                 ppid: 400,
-                comm: "resource-gate".to_string(),
+                comm: "floodgate".to_string(),
                 start_time_ms: Some(50_000),
             },
             ProcessAncestor {

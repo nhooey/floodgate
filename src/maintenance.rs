@@ -78,8 +78,8 @@ fn default_disk_check_path() -> PathBuf {
     PathBuf::from("/")
 }
 
-fn default_resource_gate_bin() -> String {
-    "resource-gate".to_string()
+fn default_floodgate_bin() -> String {
+    "floodgate".to_string()
 }
 
 fn default_min_human_idle() -> Duration {
@@ -94,12 +94,12 @@ fn default_priority() -> i32 {
     100
 }
 
-/// Settings forwarded to `resource-gate run --class idle --try`.
+/// Settings forwarded to `floodgate run --class idle --try`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GateSettings {
-    #[serde(default = "default_resource_gate_bin", alias = "resource-gate-bin")]
-    pub resource_gate_bin: String,
+    #[serde(default = "default_floodgate_bin", alias = "floodgate-bin")]
+    pub floodgate_bin: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket: Option<PathBuf>,
     #[serde(
@@ -125,7 +125,7 @@ pub struct GateSettings {
 impl Default for GateSettings {
     fn default() -> Self {
         Self {
-            resource_gate_bin: default_resource_gate_bin(),
+            floodgate_bin: default_floodgate_bin(),
             socket: None,
             status_file: None,
             min_human_idle: default_min_human_idle(),
@@ -289,9 +289,9 @@ impl MaintenanceConfig {
                 )));
             }
         }
-        if self.gate.resource_gate_bin.trim().is_empty() {
+        if self.gate.floodgate_bin.trim().is_empty() {
             return Err(MaintenanceError::Validation(
-                "gate.resource_gate_bin must not be empty".to_string(),
+                "gate.floodgate_bin must not be empty".to_string(),
             ));
         }
 
@@ -829,7 +829,7 @@ pub enum GateRunOutcome {
     DeniedBusy,
 }
 
-/// Abstraction over invoking a work item through `resource-gate run --class idle --try`.
+/// Abstraction over invoking a work item through `floodgate run --class idle --try`.
 pub trait IdleTaskExecutor {
     fn run_gated(
         &mut self,
@@ -838,16 +838,16 @@ pub trait IdleTaskExecutor {
     ) -> io::Result<GateRunOutcome>;
 }
 
-/// Default production executor invoking `resource-gate run --class idle --try`.
-pub struct ResourceGateExecutor;
+/// Default production executor invoking `floodgate run --class idle --try`.
+pub struct FloodgateExecutor;
 
-impl IdleTaskExecutor for ResourceGateExecutor {
+impl IdleTaskExecutor for FloodgateExecutor {
     fn run_gated(
         &mut self,
         gate: &GateSettings,
         item: &PlannedWorkItem,
     ) -> io::Result<GateRunOutcome> {
-        let mut cmd = Command::new(&gate.resource_gate_bin);
+        let mut cmd = Command::new(&gate.floodgate_bin);
         if let Some(ref sock) = gate.socket {
             cmd.args(["--socket", &sock.to_string_lossy()]);
         }
@@ -882,7 +882,7 @@ impl IdleTaskExecutor for ResourceGateExecutor {
 }
 
 /// Executor used when `idle-maintenance drain --inside-gate` is already running inside an outer
-/// `resource-gate run --class idle --try` single-flight lease. Re-checks the daemon's atomic
+/// `floodgate run --class idle --try` single-flight lease. Re-checks the daemon's atomic
 /// status snapshot before every task (without deadlocking on its own outer idle lease) and runs
 /// the task command directly under the inherited QoS/throttling.
 pub struct InsideGateExecutor;

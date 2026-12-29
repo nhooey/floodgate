@@ -21,12 +21,12 @@ use std::process::{Command, ExitCode};
 use std::time::Duration;
 
 /// Environment variable that disables shim gating and forces immediate fast-path `execvp`.
-pub const ENV_DISABLE: &str = "RESOURCE_GATE_DISABLE";
+pub const ENV_DISABLE: &str = "FLOODGATE_DISABLE";
 
 /// Optional environment variable specifying a shim directory to skip during `PATH` lookup.
-pub const ENV_SHIM_DIR: &str = "RESOURCE_GATE_SHIM_DIR";
+pub const ENV_SHIM_DIR: &str = "FLOODGATE_SHIM_DIR";
 
-/// Options for explicit `resource-gate shim <tool> -- <args...>` invocations.
+/// Options for explicit `floodgate shim <tool> -- <args...>` invocations.
 #[derive(Debug, Default)]
 pub struct ShimInvocationOptions<'a> {
     pub config_path: Option<&'a Path>,
@@ -35,10 +35,10 @@ pub struct ShimInvocationOptions<'a> {
     pub jobserver_fifo: Option<PathBuf>,
 }
 
-/// Detect whether the process was invoked via a multi-call symlink (`basename(argv[0]) != "resource-gate"`).
+/// Detect whether the process was invoked via a multi-call symlink (`basename(argv[0]) != "floodgate"`).
 ///
 /// Returns `Some((tool_name, args))` when invoked under another name, or `None` for normal
-/// `resource-gate` CLI invocations.
+/// `floodgate` CLI invocations.
 pub fn detect_multicall_invocation<I, S>(args: I) -> Option<(String, Vec<String>)>
 where
     I: IntoIterator<Item = S>,
@@ -513,7 +513,7 @@ fn is_builtin_bulk_invocation(ctx: &ShimInvocationContext<'_>) -> bool {
 /// Resolve the effective [`PriorityClass`] for a shimmed invocation.
 ///
 /// Precedence:
-/// 1. Explicit `RESOURCE_GATE_CLASS` environment variable.
+/// 1. Explicit `FLOODGATE_CLASS` environment variable.
 /// 2. First matching user-configured rule in `rule.class_rules`.
 /// 3. Built-in bulk/interactive rules (when `rule.builtin_class_rules` is true):
 ///    - Demote `.direnv` / `direnv` / `nix-direnv` automation to `PriorityClass::Batch`.
@@ -611,7 +611,7 @@ fn parse_env_priority_class_opt(raw: Option<&str>) -> Option<PriorityClass> {
     }
 }
 
-/// Parse an optional `RESOURCE_GATE_CLASS` environment value, falling back to `default_class`.
+/// Parse an optional `FLOODGATE_CLASS` environment value, falling back to `default_class`.
 pub fn parse_env_priority_class(raw: Option<&str>, default_class: PriorityClass) -> PriorityClass {
     parse_env_priority_class_opt(raw).unwrap_or(default_class)
 }
@@ -690,7 +690,7 @@ pub fn compute_effective_slots(paths: &GatePaths, config: &Config) -> usize {
         .max(1)
 }
 
-/// Execute `resource-gate` in multi-call shim mode for `tool` and `args`.
+/// Execute `floodgate` in multi-call shim mode for `tool` and `args`.
 pub fn run_shim(tool: &str, args: &[String], opts: ShimInvocationOptions<'_>) -> ExitCode {
     let env_shim_dir = env::var_os(ENV_SHIM_DIR)
         .filter(|v| !v.is_empty())
@@ -715,7 +715,7 @@ pub fn run_shim(tool: &str, args: &[String], opts: ShimInvocationOptions<'_>) ->
     let real_bin = match resolve_real_binary_from_env(tool, effective_shim_dir.as_deref()) {
         Ok(path) => path,
         Err(err) => {
-            eprintln!("resource-gate shim error: {err}");
+            eprintln!("floodgate shim error: {err}");
             return ExitCode::from(127);
         }
     };
@@ -783,7 +783,7 @@ pub fn run_shim(tool: &str, args: &[String], opts: ShimInvocationOptions<'_>) ->
     match run_gated_command(&run_opts) {
         Ok(code) => exit_code_from_i32(code),
         Err(err) => {
-            eprintln!("resource-gate shim error: {err}");
+            eprintln!("floodgate shim error: {err}");
             ExitCode::FAILURE
         }
     }
@@ -803,14 +803,14 @@ fn resolve_and_exec_passthrough(tool: &str, args: &[String], shim_dir: Option<&P
     let real_bin = match resolve_real_binary_from_env(tool, shim_dir) {
         Ok(path) => path,
         Err(err) => {
-            eprintln!("resource-gate shim error: {err}");
+            eprintln!("floodgate shim error: {err}");
             return ExitCode::from(127);
         }
     };
 
     let err = Command::new(&real_bin).arg0(tool).args(args).exec();
     eprintln!(
-        "resource-gate shim error: failed to exec {} as '{tool}': {err}",
+        "floodgate shim error: failed to exec {} as '{tool}': {err}",
         real_bin.display()
     );
     if err.kind() == io::ErrorKind::PermissionDenied {
@@ -832,13 +832,10 @@ mod tests {
     }
 
     #[test]
-    fn detect_multicall_distinguishes_resource_gate_from_tool_symlinks() {
+    fn detect_multicall_distinguishes_floodgate_from_tool_symlinks() {
+        assert_eq!(detect_multicall_invocation(["floodgate", "status"]), None);
         assert_eq!(
-            detect_multicall_invocation(["resource-gate", "status"]),
-            None
-        );
-        assert_eq!(
-            detect_multicall_invocation(["/usr/local/bin/resource-gate", "run", "--", "true"]),
+            detect_multicall_invocation(["/usr/local/bin/floodgate", "run", "--", "true"]),
             None
         );
         assert_eq!(
@@ -1010,12 +1007,12 @@ mod tests {
             fs::create_dir_all(d).unwrap();
         }
 
-        let fake_rg = bin_dir.join("resource-gate");
+        let fake_rg = bin_dir.join("floodgate");
         make_executable(&fake_rg);
 
-        // Symlink to resource-gate inside shim_dir.
+        // Symlink to floodgate inside shim_dir.
         symlink(&fake_rg, shim_dir.join("mytool")).unwrap();
-        // Another symlink in an unconfigured dir still pointing to resource-gate.
+        // Another symlink in an unconfigured dir still pointing to floodgate.
         symlink(&fake_rg, extra_shim_dir.join("mytool")).unwrap();
         // Real binary in real_dir.
         let real_tool = real_dir.join("mytool");
@@ -1254,7 +1251,7 @@ mod tests {
             PriorityClass::Normal
         );
 
-        // 6. Explicit RESOURCE_GATE_CLASS (including `bulk` alias) wins over everything.
+        // 6. Explicit FLOODGATE_CLASS (including `bulk` alias) wins over everything.
         let ctx_env_override = ShimInvocationContext {
             tool: "nix",
             args: &check_args,

@@ -2,12 +2,12 @@ use crate::support::{
     FakeTelemetry, GIB, PAGES_PER_MIB_16K, TestClient, fast_test_policy, start_test_daemon,
     start_test_daemon_with_policy, test_paths, wait_for_status,
 };
+use floodgate::client::{DaemonStatusRead, format_status, send_cap_update};
+use floodgate::core::{MemoryPressure, PolicyConfig, PressureState, QosTier, ThermalState};
+use floodgate::daemon::{DaemonConfig, spawn_daemon};
+use floodgate::protocol::{STATUS_SCHEMA_VERSION, ServerMessage, StatusSnapshot};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
-use resource_gate::client::{DaemonStatusRead, format_status, send_cap_update};
-use resource_gate::core::{MemoryPressure, PolicyConfig, PressureState, QosTier, ThermalState};
-use resource_gate::daemon::{DaemonConfig, spawn_daemon};
-use resource_gate::protocol::{STATUS_SCHEMA_VERSION, ServerMessage, StatusSnapshot};
 use std::fs;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -333,7 +333,7 @@ fn sigkill_of_gated_process_releases_slot_immediately() {
     let telemetry = FakeTelemetry::nominal();
     let (paths, handle) = start_test_daemon(&tmp, telemetry, 1);
 
-    let bin = env!("CARGO_BIN_EXE_resource-gate");
+    let bin = env!("CARGO_BIN_EXE_floodgate");
     let mut child = Command::new(bin)
         .args([
             "--socket",
@@ -351,7 +351,7 @@ fn sigkill_of_gated_process_releases_slot_immediately() {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn resource-gate run");
+        .expect("spawn floodgate run");
 
     wait_for_status(&handle, &paths, |s| s.heavy_slots.active == 1);
 
@@ -375,12 +375,12 @@ fn sigkill_of_gated_process_releases_slot_immediately() {
 }
 
 #[test]
-fn nested_resource_gate_run_passes_through_without_deadlocking() {
+fn nested_floodgate_run_passes_through_without_deadlocking() {
     let tmp = TempDir::new().unwrap();
     let tel = FakeTelemetry::nominal();
     // heavy_slots = 1 would deadlock immediately if nested run tried to acquire a second slot.
     let (paths, handle) = start_test_daemon(&tmp, tel, 1);
-    let bin = env!("CARGO_BIN_EXE_resource-gate");
+    let bin = env!("CARGO_BIN_EXE_floodgate");
 
     let out = Command::new(bin)
         .args([
@@ -397,10 +397,10 @@ fn nested_resource_gate_run_passes_through_without_deadlocking() {
             "--",
             "/bin/sh",
             "-c",
-            "printf '%s|%s|%s' \"$RESOURCE_GATE_ACTIVE\" \"$RESOURCE_GATE_ROLE\" \"$RESOURCE_GATE_SLOT_ID\"",
+            "printf '%s|%s|%s' \"$FLOODGATE_ACTIVE\" \"$FLOODGATE_ROLE\" \"$FLOODGATE_SLOT_ID\"",
         ])
         .output()
-        .expect("nested resource-gate run should complete without deadlocking");
+        .expect("nested floodgate run should complete without deadlocking");
 
     assert!(
         out.status.success(),
@@ -426,20 +426,20 @@ fn nested_command_with_stripped_env_bypasses_via_ancestor_pid_without_deadlockin
     let tmp = TempDir::new().unwrap();
     let tel = FakeTelemetry::nominal();
     // heavy_slots = 1 would self-deadlock if the grandchild queued behind its own ancestor
-    // after RESOURCE_GATE_ACTIVE is stripped from the environment.
+    // after FLOODGATE_ACTIVE is stripped from the environment.
     let (paths, handle) = start_test_daemon(&tmp, tel, 1);
-    let bin = env!("CARGO_BIN_EXE_resource-gate");
+    let bin = env!("CARGO_BIN_EXE_floodgate");
 
     let script = format!(
-        "outer_slot=\"$RESOURCE_GATE_SLOT_ID\"; \
-         unset RESOURCE_GATE_ACTIVE RESOURCE_GATE_ROLE RESOURCE_GATE_SLOT_ID; \
-         inner=\"$({bin} --socket '{}' run --no-taskpolicy -- /bin/sh -c 'printf \"%s|%s|%s\" \"$RESOURCE_GATE_ACTIVE\" \"$RESOURCE_GATE_ROLE\" \"$RESOURCE_GATE_SLOT_ID\"')\"; \
+        "outer_slot=\"$FLOODGATE_SLOT_ID\"; \
+         unset FLOODGATE_ACTIVE FLOODGATE_ROLE FLOODGATE_SLOT_ID; \
+         inner=\"$({bin} --socket '{}' run --no-taskpolicy -- /bin/sh -c 'printf \"%s|%s|%s\" \"$FLOODGATE_ACTIVE\" \"$FLOODGATE_ROLE\" \"$FLOODGATE_SLOT_ID\"')\"; \
          printf '%s>>%s' \"$outer_slot\" \"$inner\"",
         paths.socket_path.display()
     );
 
     let out = Command::new(bin)
-        .env_remove("RESOURCE_GATE_ACTIVE")
+        .env_remove("FLOODGATE_ACTIVE")
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -466,7 +466,7 @@ fn nested_command_with_stripped_env_bypasses_via_ancestor_pid_without_deadlockin
     assert_eq!(parts.len(), 3, "unexpected inner output: {stdout}");
     assert_eq!(
         parts[0], "1",
-        "re-entrant run must re-stamp RESOURCE_GATE_ACTIVE=1"
+        "re-entrant run must re-stamp FLOODGATE_ACTIVE=1"
     );
     assert_eq!(parts[1], "reentrant");
     assert_eq!(

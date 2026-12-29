@@ -1,10 +1,10 @@
 use crate::support::{
     FakeTelemetry, fast_test_policy, start_test_daemon_with_policy, test_paths, wait_for_status,
 };
-use resource_gate::client::{DaemonStatusRead, format_status, read_status};
-use resource_gate::core::{QosTier, ThermalState};
-use resource_gate::daemon::{DaemonConfig, spawn_daemon};
-use resource_gate::paths::GatePaths;
+use floodgate::client::{DaemonStatusRead, format_status, read_status};
+use floodgate::core::{QosTier, ThermalState};
+use floodgate::daemon::{DaemonConfig, spawn_daemon};
+use floodgate::paths::GatePaths;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -23,14 +23,11 @@ fn cli_fallback_when_daemon_stopped_and_offline_status() {
 
     let read = read_status(&paths);
     assert!(matches!(read, DaemonStatusRead::Offline));
-    assert_eq!(
-        format_status(&read, false).unwrap(),
-        "resource-gate: offline"
-    );
+    assert_eq!(format_status(&read, false).unwrap(), "floodgate: offline");
     let json_text = format_status(&read, true).unwrap();
     assert!(json_text.contains("\"online\": false"));
 
-    let bin = env!("CARGO_BIN_EXE_resource-gate");
+    let bin = env!("CARGO_BIN_EXE_floodgate");
     let output = Command::new(bin)
         .args([
             "--socket",
@@ -60,7 +57,7 @@ fn cli_fallback_when_daemon_stopped_and_offline_status() {
 #[test]
 fn cli_config_show_check_and_print_default() {
     let tmp = TempDir::new().unwrap();
-    let bin = env!("CARGO_BIN_EXE_resource-gate");
+    let bin = env!("CARGO_BIN_EXE_floodgate");
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config");
 
     // 1. config print-default round-trips to Config::default().
@@ -75,8 +72,8 @@ fn cli_config_show_check_and_print_default() {
     );
     let default_yaml = String::from_utf8(print_out.stdout).unwrap();
     let parsed_default =
-        resource_gate::config::Config::from_yaml_str(&default_yaml).expect("valid default YAML");
-    assert_eq!(parsed_default, resource_gate::config::Config::default());
+        floodgate::config::Config::from_yaml_str(&default_yaml).expect("valid default YAML");
+    assert_eq!(parsed_default, floodgate::config::Config::default());
 
     // 2. config check --config <valid> succeeds.
     let valid_path = fixtures.join("valid.yaml");
@@ -107,11 +104,11 @@ fn cli_config_show_check_and_print_default() {
         .expect("run config check on invalid file");
     assert!(!check_err.status.success());
 
-    // 4. config show --config <valid> merges file + RESOURCE_GATE__* env as lean YAML.
+    // 4. config show --config <valid> merges file + FLOODGATE__* env as lean YAML.
     let show_out = Command::new(bin)
         .args(["config", "show", "--config", valid_path.to_str().unwrap()])
-        .env("RESOURCE_GATE__SAMPLING__TICK", "3s")
-        .env("RESOURCE_GATE__STARVATION__MAX_WAIT", "12m")
+        .env("FLOODGATE__SAMPLING__TICK", "3s")
+        .env("FLOODGATE__STARVATION__MAX_WAIT", "12m")
         .output()
         .expect("run config show");
     assert!(
@@ -125,7 +122,7 @@ fn cli_config_show_check_and_print_default() {
         "config show should emit lean YAML without provenance comments: {shown_yaml}"
     );
     let parsed_shown =
-        resource_gate::config::Config::from_yaml_str(&shown_yaml).expect("valid shown YAML");
+        floodgate::config::Config::from_yaml_str(&shown_yaml).expect("valid shown YAML");
     assert_eq!(parsed_shown.sampling.tick, Duration::from_secs(3));
     assert_eq!(parsed_shown.memory.swapin_mib_per_s.elevated.enter, 6.0);
     assert_eq!(parsed_shown.memory.swapin_mib_per_s.elevated.exit, 2.0);
@@ -134,9 +131,9 @@ fn cli_config_show_check_and_print_default() {
         Duration::from_secs(12 * 60)
     );
 
-    // 5. config show without --config discovers $XDG_CONFIG_HOME/resource-gate/config.yaml.
+    // 5. config show without --config discovers $XDG_CONFIG_HOME/floodgate/config.yaml.
     let xdg_dir = tmp.path().join("xdg");
-    let xdg_app_dir = xdg_dir.join("resource-gate");
+    let xdg_app_dir = xdg_dir.join("floodgate");
     fs::create_dir_all(&xdg_app_dir).unwrap();
     fs::copy(
         fixtures.join("xdg-warmup.yaml"),
@@ -154,7 +151,7 @@ fn cli_config_show_check_and_print_default() {
         String::from_utf8_lossy(&xdg_show.stderr)
     );
     let parsed_xdg =
-        resource_gate::config::Config::from_yaml_str(&String::from_utf8(xdg_show.stdout).unwrap())
+        floodgate::config::Config::from_yaml_str(&String::from_utf8(xdg_show.stdout).unwrap())
             .expect("valid XDG shown YAML");
     assert_eq!(parsed_xdg.sampling.warmup, Duration::from_secs(9));
 }
@@ -180,15 +177,15 @@ fn custom_runtime_dir_env_wires_status_and_creates_0700_dir() {
     let mode = fs::metadata(&rt_dir).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o700, "runtime_dir should be 0700");
 
-    let bin = env!("CARGO_BIN_EXE_resource-gate");
+    let bin = env!("CARGO_BIN_EXE_floodgate");
     let out = Command::new(bin)
-        .env("RESOURCE_GATE_RUNTIME_DIR", &rt_dir)
-        .env_remove("RESOURCE_GATE_SOCKET")
-        .env_remove("RESOURCE_GATE_STATUS_FILE")
-        .env_remove("RESOURCE_GATE_JOBSERVER_FIFO")
+        .env("FLOODGATE_RUNTIME_DIR", &rt_dir)
+        .env_remove("FLOODGATE_SOCKET")
+        .env_remove("FLOODGATE_STATUS_FILE")
+        .env_remove("FLOODGATE_JOBSERVER_FIFO")
         .args(["status", "--json"])
         .output()
-        .expect("run status with RESOURCE_GATE_RUNTIME_DIR");
+        .expect("run status with FLOODGATE_RUNTIME_DIR");
     assert!(out.status.success());
     let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(parsed["online"], true);
@@ -222,7 +219,7 @@ fn status_distinguishes_permission_denied_from_offline() {
     );
     let human = format_status(&read, false).unwrap();
     assert!(human.contains("permission denied"));
-    assert!(human.contains("RESOURCE_GATE_RUNTIME_DIR"));
+    assert!(human.contains("FLOODGATE_RUNTIME_DIR"));
 
     let json_text = format_status(&read, true).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&json_text).unwrap();
@@ -251,11 +248,11 @@ fn taskpolicy_background_eperm_falls_back_gracefully() {
     fs::set_permissions(&mock_tp_deny_all, fs::Permissions::from_mode(0o755)).unwrap();
 
     // Under Normal pressure (`QosTier::Default`), taskpolicy is not invoked at all (no warnings).
-    let bin = env!("CARGO_BIN_EXE_resource-gate");
+    let bin = env!("CARGO_BIN_EXE_floodgate");
     let out_normal = Command::new(bin)
-        .env("RESOURCE_GATE_TASKPOLICY_BIN", &mock_tp_deny_all)
-        .env_remove("RESOURCE_GATE_ACTIVE")
-        .env_remove("RESOURCE_GATE_NO_TASKPOLICY")
+        .env("FLOODGATE_TASKPOLICY_BIN", &mock_tp_deny_all)
+        .env_remove("FLOODGATE_ACTIVE")
+        .env_remove("FLOODGATE_NO_TASKPOLICY")
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -294,9 +291,9 @@ fn taskpolicy_background_eperm_falls_back_gracefully() {
     fs::set_permissions(&mock_tp_utility, fs::Permissions::from_mode(0o755)).unwrap();
 
     let out = Command::new(bin)
-        .env("RESOURCE_GATE_TASKPOLICY_BIN", &mock_tp_utility)
-        .env_remove("RESOURCE_GATE_ACTIVE")
-        .env_remove("RESOURCE_GATE_NO_TASKPOLICY")
+        .env("FLOODGATE_TASKPOLICY_BIN", &mock_tp_utility)
+        .env_remove("FLOODGATE_ACTIVE")
+        .env_remove("FLOODGATE_NO_TASKPOLICY")
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -321,9 +318,9 @@ fn taskpolicy_background_eperm_falls_back_gracefully() {
     );
 
     let out_direct = Command::new(bin)
-        .env("RESOURCE_GATE_TASKPOLICY_BIN", &mock_tp_deny_all)
-        .env_remove("RESOURCE_GATE_ACTIVE")
-        .env_remove("RESOURCE_GATE_NO_TASKPOLICY")
+        .env("FLOODGATE_TASKPOLICY_BIN", &mock_tp_deny_all)
+        .env_remove("FLOODGATE_ACTIVE")
+        .env_remove("FLOODGATE_NO_TASKPOLICY")
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),

@@ -1,6 +1,6 @@
 # Hierarchical scheduling decisions
 
-Design rationale, alternatives considered, and operational trade-offs for oldest-ancestor-first scheduling in `resource-gate`.
+Design rationale, alternatives considered, and operational trade-offs for oldest-ancestor-first scheduling in `floodgate`.
 
 ## Alternatives considered
 
@@ -16,7 +16,7 @@ Design rationale, alternatives considered, and operational trade-offs for oldest
 
 ### Non-preemptive running tasks
 
-`resource-gate` never preempts an active slot holder.
+`floodgate` never preempts an active slot holder.
 When an older build enters a serial phase and a younger build backfills an idle slot, the older build's next parallel sub-task waits until the younger sub-task finishes and releases its slot.
 This trade-off is intentional:
 
@@ -25,9 +25,9 @@ This trade-off is intentional:
 
 ### Daemon boundaries and environment propagation
 
-Environment variables (`RESOURCE_GATE_ROOT_TS`, `RESOURCE_GATE_ROOT_ID`) propagate cleanly through shells, build tools, and wrappers, and can be forwarded explicitly across tool boundaries.
+Environment variables (`FLOODGATE_ROOT_TS`, `FLOODGATE_ROOT_ID`) propagate cleanly through shells, build tools, and wrappers, and can be forwarded explicitly across tool boundaries.
 Where a build crosses a daemon boundary such as `nix-daemon` (which strips caller environment variables and spawns builders under its own PID), neither implicit environment inheritance nor OS `ppid` walking crosses the boundary automatically.
-Callers crossing such boundaries must propagate `RESOURCE_GATE_ROOT_TS` and `RESOURCE_GATE_ROOT_ID` explicitly (or stamp them at the wrapper that enters `resource-gate`).
+Callers crossing such boundaries must propagate `FLOODGATE_ROOT_TS` and `FLOODGATE_ROOT_ID` explicitly (or stamp them at the wrapper that enters `floodgate`).
 OS `ppid` lookup is therefore strictly a secondary fallback for local process trees where an intermediate wrapper stripped environment variables without reparenting under a daemon.
 
 ### Starvation protection and fairness
@@ -39,6 +39,6 @@ Two edge cases are worth noting:
 
 - **Pressure starvation trickle:** `compute_budget` already includes a starvation trickle under `PressureState::Pressured` based on `queue_head_wait_ms`.
   Because the queue head is the highest-priority (oldest-ancestor) waiter, the trickle continues to unblock the oldest build first rather than letting a newer waiter bypass it.
-- **Long-lived interactive shells or daemons:** a long-running wrapper that stamps `RESOURCE_GATE_ROOT_TS` once at startup and spawns unrelated jobs over hours would give all of its descendants an artificially ancient timestamp.
-  Top-level wrappers should stamp a fresh `RESOURCE_GATE_ROOT_TS` per logical build or command invocation rather than exporting a single session-wide timestamp.
+- **Long-lived interactive shells or daemons:** a long-running wrapper that stamps `FLOODGATE_ROOT_TS` once at startup and spawns unrelated jobs over hours would give all of its descendants an artificially ancient timestamp.
+  Top-level wrappers should stamp a fresh `FLOODGATE_ROOT_TS` per logical build or command invocation rather than exporting a single session-wide timestamp.
   If strict aging or per-root fairness budgets are ever needed, they can be added as an optional policy extension without changing the wire protocol.

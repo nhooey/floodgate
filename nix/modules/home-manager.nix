@@ -6,24 +6,24 @@ self:
   ...
 }:
 let
-  cfg = config.services.resource-gate;
+  cfg = config.services.floodgate;
   defaultPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
   yamlFormat = pkgs.formats.yaml { };
 in
 {
-  options.services.resource-gate = {
-    enable = lib.mkEnableOption "resource-gate macOS resource coordination daemon";
+  options.services.floodgate = {
+    enable = lib.mkEnableOption "floodgate macOS resource coordination daemon";
 
     package = lib.mkOption {
       type = lib.types.package;
       default = defaultPkg;
-      description = "The resource-gate package to run.";
+      description = "The floodgate package to run.";
     };
 
     settings = lib.mkOption {
       type = yamlFormat.type;
       default = { };
-      description = "YAML configuration settings written to resource-gate.yaml and passed via --config.";
+      description = "YAML configuration settings written to floodgate.yaml and passed via --config.";
     };
 
     heavySlots = lib.mkOption {
@@ -58,19 +58,19 @@ in
 
     logPath = lib.mkOption {
       type = lib.types.str;
-      default = "${config.home.homeDirectory}/Library/Logs/resource-gate.log";
+      default = "${config.home.homeDirectory}/Library/Logs/floodgate.log";
       description = "Log file path for launchd stdout/stderr.";
     };
 
     extraArgs = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      description = "Additional command-line arguments passed to resource-gate daemon.";
+      description = "Additional command-line arguments passed to floodgate daemon.";
     };
   };
 
   config = lib.mkIf cfg.enable {
-    launchd.agents.resource-gate = import ./launchd-agent.nix {
+    launchd.agents.floodgate = import ./launchd-agent.nix {
       inherit lib pkgs cfg;
       package = cfg.package;
     };

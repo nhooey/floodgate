@@ -1,14 +1,14 @@
-use resource_gate::client::{DaemonStatusRead, read_status};
-use resource_gate::core::{
+use floodgate::client::{DaemonStatusRead, read_status};
+use floodgate::core::{
     HardwareTopology, HysteresisDurations, MemoryPressure, PolicyConfig, PriorityClass,
     TelemetrySnapshot, ThermalState,
 };
-use resource_gate::daemon::{DaemonConfig, DaemonHandle, spawn_daemon_with_controllers};
-use resource_gate::idle::{MockIdleTelemetry, PowerSource};
-use resource_gate::paths::GatePaths;
-use resource_gate::process_tree::{ProcessTreeController, QosSweepResult};
-use resource_gate::protocol::{ClientRequest, ServerMessage, StatusSnapshot};
-use resource_gate::telemetry::TelemetrySource;
+use floodgate::daemon::{DaemonConfig, DaemonHandle, spawn_daemon_with_controllers};
+use floodgate::idle::{MockIdleTelemetry, PowerSource};
+use floodgate::paths::GatePaths;
+use floodgate::process_tree::{ProcessTreeController, QosSweepResult};
+use floodgate::protocol::{ClientRequest, ServerMessage, StatusSnapshot};
+use floodgate::telemetry::TelemetrySource;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;

@@ -1,13 +1,13 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use resource_gate::client::{
+use floodgate::client::{
     RunOptions, exit_code_from_i32, format_status, read_status, run_gated_command, send_cap_update,
 };
-use resource_gate::config::Config;
-use resource_gate::core::{ControllerState, PriorityClass, step};
-use resource_gate::daemon::{DaemonConfig, run_daemon_foreground_with_factory};
-use resource_gate::paths::GatePaths;
-use resource_gate::shim::{ShimInvocationOptions, detect_multicall_invocation, run_shim};
-use resource_gate::telemetry::{NativeTelemetry, TelemetrySource};
+use floodgate::config::Config;
+use floodgate::core::{ControllerState, PriorityClass, step};
+use floodgate::daemon::{DaemonConfig, run_daemon_foreground_with_factory};
+use floodgate::paths::GatePaths;
+use floodgate::shim::{ShimInvocationOptions, detect_multicall_invocation, run_shim};
+use floodgate::telemetry::{NativeTelemetry, TelemetrySource};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -18,12 +18,12 @@ use std::time::{Duration, Instant};
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "resource-gate",
+    name = "floodgate",
     version,
     about = "macOS-aware resource coordination daemon (GNU Make 4.4 FIFO jobserver + Unix-socket heavy-command admission queue) and CLI wrapper"
 )]
 struct Cli {
-    /// Path to YAML configuration file (defaults to $XDG_CONFIG_HOME/resource-gate/config.yaml).
+    /// Path to YAML configuration file (defaults to $XDG_CONFIG_HOME/floodgate/config.yaml).
     #[arg(long, global = true)]
     config: Option<PathBuf>,
 
@@ -78,7 +78,7 @@ enum ConfigCommands {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Run the long-lived macOS resource-gate daemon.
+    /// Run the long-lived macOS floodgate daemon.
     Daemon {
         /// Override maximum concurrent heavy-command slots in normal state.
         #[arg(long)]
@@ -99,13 +99,13 @@ enum Commands {
         #[arg(
             long,
             value_enum,
-            env = "RESOURCE_GATE_CLASS",
+            env = "FLOODGATE_CLASS",
             default_value_t = CliRunClass::Normal
         )]
         class: CliRunClass,
 
         /// Explicit task start epoch in milliseconds since Unix epoch (oldest-first within class).
-        #[arg(long, env = "RESOURCE_GATE_TASK_EPOCH")]
+        #[arg(long, env = "FLOODGATE_TASK_EPOCH")]
         task_epoch: Option<u64>,
 
         /// Non-blocking admission check: exit immediately when denied instead of waiting (`--class idle` only).
@@ -233,7 +233,7 @@ fn run_sample(
     let start = Instant::now();
     let mut stdout = io::stdout().lock();
 
-    let mut emit = |snap: &resource_gate::core::TelemetrySnapshot,
+    let mut emit = |snap: &floodgate::core::TelemetrySnapshot,
                     ctrl: &ControllerState|
      -> Result<(), String> {
         let signals = ctrl.signals(&policy);
@@ -305,13 +305,13 @@ fn main() -> ExitCode {
             let mut file_cfg = match Config::load(cli.config.as_deref()) {
                 Ok(cfg) => cfg,
                 Err(err) => {
-                    eprintln!("resource-gate config error: {err}");
+                    eprintln!("floodgate config error: {err}");
                     return ExitCode::FAILURE;
                 }
             };
             file_cfg.apply_cli_overrides(heavy_slots, interactive_reserve, tick_ms);
             if let Err(err) = file_cfg.validate() {
-                eprintln!("resource-gate config error: {err}");
+                eprintln!("floodgate config error: {err}");
                 return ExitCode::FAILURE;
             }
 
@@ -336,7 +336,7 @@ fn main() -> ExitCode {
             }) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
-                    eprintln!("resource-gate daemon error: {err}");
+                    eprintln!("floodgate daemon error: {err}");
                     ExitCode::FAILURE
                 }
             }
@@ -365,7 +365,7 @@ fn main() -> ExitCode {
                 && (min_human_idle.is_some() || require_ac || skip_exit_zero)
             {
                 eprintln!(
-                    "resource-gate run error: --min-human-idle, --require-ac, and --skip-exit-zero require --class idle --try"
+                    "floodgate run error: --min-human-idle, --require-ac, and --skip-exit-zero require --class idle --try"
                 );
                 return ExitCode::FAILURE;
             }
@@ -373,9 +373,7 @@ fn main() -> ExitCode {
                 Some(raw) => match humantime::parse_duration(&raw) {
                     Ok(dur) => dur,
                     Err(err) => {
-                        eprintln!(
-                            "resource-gate run error: invalid --min-human-idle '{raw}': {err}"
-                        );
+                        eprintln!("floodgate run error: invalid --min-human-idle '{raw}': {err}");
                         return ExitCode::FAILURE;
                     }
                 },
@@ -400,7 +398,7 @@ fn main() -> ExitCode {
             match run_gated_command(&opts) {
                 Ok(code) => exit_code_from_i32(code),
                 Err(err) => {
-                    eprintln!("resource-gate run error: {err}");
+                    eprintln!("floodgate run error: {err}");
                     ExitCode::FAILURE
                 }
             }
@@ -422,7 +420,7 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
-                    eprintln!("resource-gate status error: {err}");
+                    eprintln!("floodgate status error: {err}");
                     ExitCode::FAILURE
                 }
             }
@@ -444,12 +442,12 @@ fn main() -> ExitCode {
             match send_cap_update(&paths.socket_path, heavy_slots, jobserver_tokens, reset) {
                 Ok((slots, tokens)) => {
                     println!(
-                        "resource-gate: updated caps (heavy_slots={slots}, jobserver_tokens={tokens})"
+                        "floodgate: updated caps (heavy_slots={slots}, jobserver_tokens={tokens})"
                     );
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
-                    eprintln!("resource-gate cap error: {err}");
+                    eprintln!("floodgate cap error: {err}");
                     ExitCode::FAILURE
                 }
             }
@@ -462,7 +460,7 @@ fn main() -> ExitCode {
                         ExitCode::SUCCESS
                     }
                     Err(err) => {
-                        eprintln!("resource-gate config error: {err}");
+                        eprintln!("floodgate config error: {err}");
                         ExitCode::FAILURE
                     }
                 }
@@ -473,7 +471,7 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
-                    eprintln!("resource-gate config error: {err}");
+                    eprintln!("floodgate config error: {err}");
                     ExitCode::FAILURE
                 }
             },
@@ -483,7 +481,7 @@ fn main() -> ExitCode {
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
-                    eprintln!("resource-gate config check failed: {err}");
+                    eprintln!("floodgate config check failed: {err}");
                     ExitCode::FAILURE
                 }
             },
@@ -506,14 +504,14 @@ fn main() -> ExitCode {
             let file_cfg = match Config::load(cli.config.as_deref()) {
                 Ok(cfg) => cfg,
                 Err(err) => {
-                    eprintln!("resource-gate config error: {err}");
+                    eprintln!("floodgate config error: {err}");
                     return ExitCode::FAILURE;
                 }
             };
             match run_sample(&file_cfg, &interval, &duration, jsonl) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
-                    eprintln!("resource-gate sample error: {err}");
+                    eprintln!("floodgate sample error: {err}");
                     ExitCode::FAILURE
                 }
             }
@@ -528,7 +526,7 @@ mod tests {
     #[test]
     fn cli_parses_idle_run_flags_and_headless_variants() {
         let parsed = Cli::try_parse_from([
-            "resource-gate",
+            "floodgate",
             "run",
             "--class",
             "idle",
@@ -569,7 +567,7 @@ mod tests {
         }
 
         let bare_headless = Cli::try_parse_from([
-            "resource-gate",
+            "floodgate",
             "run",
             "--class",
             "idle",
@@ -588,7 +586,7 @@ mod tests {
         ));
 
         let false_headless = Cli::try_parse_from([
-            "resource-gate",
+            "floodgate",
             "run",
             "--class",
             "idle",
@@ -619,7 +617,7 @@ mod tests {
             ("idle", CliRunClass::Idle),
         ] {
             let parsed = Cli::try_parse_from([
-                "resource-gate",
+                "floodgate",
                 "run",
                 "--class",
                 raw,
@@ -644,7 +642,7 @@ mod tests {
     #[test]
     fn cli_parses_shim_subcommand_with_passthrough_args() {
         let parsed = Cli::try_parse_from([
-            "resource-gate",
+            "floodgate",
             "--config",
             "/tmp/test.yaml",
             "shim",
@@ -668,7 +666,7 @@ mod tests {
 
     #[test]
     fn cli_parses_allow_backfill_flag_variants() {
-        let default_run = Cli::try_parse_from(["resource-gate", "run", "--", "true"]).unwrap();
+        let default_run = Cli::try_parse_from(["floodgate", "run", "--", "true"]).unwrap();
         assert!(matches!(
             default_run.command,
             Commands::Run {
@@ -677,14 +675,9 @@ mod tests {
             }
         ));
 
-        let no_backfill = Cli::try_parse_from([
-            "resource-gate",
-            "run",
-            "--allow-backfill=false",
-            "--",
-            "true",
-        ])
-        .unwrap();
+        let no_backfill =
+            Cli::try_parse_from(["floodgate", "run", "--allow-backfill=false", "--", "true"])
+                .unwrap();
         assert!(matches!(
             no_backfill.command,
             Commands::Run {

@@ -1843,7 +1843,7 @@ pub enum GateEvent {
     },
 }
 
-/// Admission class for `resource-gate run`.
+/// Admission class for `floodgate run`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdmissionClass {
@@ -2020,7 +2020,7 @@ impl GateState {
     /// Return the first active heavy or idle slot holder whose `pid` or `child_pid` appears
     /// in `ancestor_pids` (ignoring PID `<= 1`).
     ///
-    /// Prevents nested self-deadlocks when a gated process tree strips `RESOURCE_GATE_ACTIVE`
+    /// Prevents nested self-deadlocks when a gated process tree strips `FLOODGATE_ACTIVE`
     /// before invoking a child command.
     pub fn find_ancestor_holder(&self, ancestor_pids: &[u32]) -> Option<&Holder> {
         if ancestor_pids.is_empty() {

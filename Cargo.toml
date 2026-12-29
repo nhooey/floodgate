@@ -1,8 +1,8 @@
 [package]
-name = "resource-gate"
+name = "floodgate"
 version = "0.1.0"
 edition = "2021"
-description = "macOS-aware resource-gate daemon (GNU Make 4.4 FIFO jobserver + Unix-socket heavy-command admission queue) and CLI wrapper"
+description = "macOS-aware resource coordination daemon (GNU Make 4.4 FIFO jobserver + Unix-socket heavy-command admission queue) and CLI wrapper"
 license = "MIT"
 
 [dependencies]

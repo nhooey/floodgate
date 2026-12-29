@@ -167,7 +167,7 @@ pub fn spawn_daemon_with_controllers(
     };
 
     let join = thread::Builder::new()
-        .name("resource-gate-daemon".to_string())
+        .name("floodgate-daemon".to_string())
         .spawn(move || {
             run_daemon_inner(config, telemetry, idle_telemetry, process_tree, channels)
         })?;
@@ -330,7 +330,7 @@ fn run_daemon_inner(
     let accept_shutdown = shutdown.clone();
     let accept_tx = tx.clone();
     let accept_thread = thread::Builder::new()
-        .name("resource-gate-accept".to_string())
+        .name("floodgate-accept".to_string())
         .spawn(move || {
             let mut next_client_id: u64 = 1;
             while !accept_shutdown.load(Ordering::SeqCst) {
@@ -361,7 +361,7 @@ fn run_daemon_inner(
     let tick_tx = tx.clone();
     let tick_interval = config.tick_interval;
     let tick_thread = thread::Builder::new()
-        .name("resource-gate-ticker".to_string())
+        .name("floodgate-ticker".to_string())
         .spawn(move || {
             while !tick_shutdown.load(Ordering::SeqCst) {
                 thread::sleep(tick_interval);
@@ -589,7 +589,7 @@ fn run_daemon_inner(
                 if controller.state != prev_pressure_state {
                     let reasons = controller.reasons(&config.policy);
                     eprintln!(
-                        "resource-gate: state {} -> {} (raw={}, kernel_level={}, swap_in={:.1} MiB/s, swap_out={:.1} MiB/s, reasons=[{}])",
+                        "floodgate: state {} -> {} (raw={}, kernel_level={}, swap_in={:.1} MiB/s, swap_out={:.1} MiB/s, reasons=[{}])",
                         prev_pressure_state,
                         controller.state,
                         controller.signal_levels.raw_max(),

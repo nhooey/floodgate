@@ -1,16 +1,16 @@
-use resource_gate::client::{DaemonStatusRead, read_status};
-use resource_gate::core::{
+use floodgate::client::{DaemonStatusRead, read_status};
+use floodgate::core::{
     HardwareTopology, HysteresisDurations, MemoryPressure, PolicyConfig, TelemetrySnapshot,
     ThermalState,
 };
-use resource_gate::daemon::{DaemonConfig, DaemonHandle, spawn_daemon_with_idle_telemetry};
-use resource_gate::idle::{HumanIdleReading, MockIdleTelemetry, PowerSource};
-use resource_gate::maintenance::{
+use floodgate::daemon::{DaemonConfig, DaemonHandle, spawn_daemon_with_idle_telemetry};
+use floodgate::idle::{HumanIdleReading, MockIdleTelemetry, PowerSource};
+use floodgate::maintenance::{
     DrainItemOutcome, DrainReport, MaintenanceStatus, queue_dir, read_stamp,
 };
-use resource_gate::paths::GatePaths;
-use resource_gate::protocol::StatusSnapshot;
-use resource_gate::telemetry::TelemetrySource;
+use floodgate::paths::GatePaths;
+use floodgate::protocol::StatusSnapshot;
+use floodgate::telemetry::TelemetrySource;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -20,7 +20,7 @@ use tempfile::TempDir;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const MAINT_BIN: &str = env!("CARGO_BIN_EXE_idle-maintenance");
-const GATE_BIN: &str = env!("CARGO_BIN_EXE_resource-gate");
+const GATE_BIN: &str = env!("CARGO_BIN_EXE_floodgate");
 
 struct NominalTelemetry;
 
@@ -123,7 +123,7 @@ impl MaintenanceHarness {
             self.state_dir.to_str().unwrap(),
             "--socket",
             self.paths.socket_path.to_str().unwrap(),
-            "--resource-gate-bin",
+            "--floodgate-bin",
             GATE_BIN,
             "drain",
             "--json",
@@ -369,7 +369,7 @@ fn cli_drain_halts_mid_pass_when_human_returns_between_tasks() {
 }
 
 #[test]
-fn outer_resource_gate_idle_invokes_idle_maintenance_drain_inside_gate() {
+fn outer_floodgate_idle_invokes_idle_maintenance_drain_inside_gate() {
     let harness = MaintenanceHarness::start("drain-tasks.yaml", "outer.log");
 
     let out = Command::new(GATE_BIN)
@@ -403,7 +403,7 @@ fn outer_resource_gate_idle_invokes_idle_maintenance_drain_inside_gate() {
         ])
         .env("MAINTENANCE_TEST_LOG", &harness.log_file)
         .output()
-        .expect("run outer resource-gate -> idle-maintenance drain --inside-gate");
+        .expect("run outer floodgate -> idle-maintenance drain --inside-gate");
     assert!(
         out.status.success(),
         "outer idle drain failed: {}",

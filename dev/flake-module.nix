@@ -23,7 +23,7 @@
         inherit pkgs lib craneLib;
         inherit (inputs) cli-plugins;
       };
-      resource-gate = self.packages.${system}.resource-gate;
+      floodgate = self.packages.${system}.floodgate;
       idle-maintenance = self.packages.${system}.idle-maintenance;
 
       mkAttrsOption = lib.mkOption {
@@ -88,7 +88,7 @@
     in
     {
       checks = craneChecks.checks // {
-        inherit resource-gate idle-maintenance;
+        inherit floodgate idle-maintenance;
 
         nix-modules-eval =
           let
@@ -96,9 +96,9 @@
               stub = darwinStubModule;
               module = self.darwinModules.default;
               config = {
-                services.resource-gate = {
+                services.floodgate = {
                   enable = true;
-                  package = resource-gate;
+                  package = floodgate;
                   settings = {
                     sampling = {
                       tick = "2s";
@@ -147,26 +147,26 @@
               stub = mkHomeStubModule "/Users/test";
               module = self.homeManagerModules.default;
               config = {
-                services.resource-gate = {
+                services.floodgate = {
                   enable = true;
-                  package = resource-gate;
+                  package = floodgate;
                   settings = { };
                 };
               };
             };
 
-            darwinSvc = darwinEval.config.launchd.user.agents.resource-gate.serviceConfig;
-            homeSvc = homeEval.config.launchd.agents.resource-gate.config;
+            darwinSvc = darwinEval.config.launchd.user.agents.floodgate.serviceConfig;
+            homeSvc = homeEval.config.launchd.agents.floodgate.config;
             darwinConfigPath = builtins.elemAt darwinSvc.ProgramArguments 3;
             homeConfigPath = builtins.elemAt homeSvc.ProgramArguments 3;
           in
-          assert darwinSvc.StandardOutPath == "~/Library/Logs/resource-gate.log";
-          assert homeSvc.StandardOutPath == "/Users/test/Library/Logs/resource-gate.log";
+          assert darwinSvc.StandardOutPath == "~/Library/Logs/floodgate.log";
+          assert homeSvc.StandardOutPath == "/Users/test/Library/Logs/floodgate.log";
           assert builtins.elemAt darwinSvc.ProgramArguments 2 == "--config";
           assert builtins.elemAt homeSvc.ProgramArguments 2 == "--config";
-          pkgs.runCommand "resource-gate-nix-modules-check" { } ''
-            ${lib.getExe resource-gate} config check --config ${darwinConfigPath}
-            ${lib.getExe resource-gate} config check --config ${homeConfigPath}
+          pkgs.runCommand "floodgate-nix-modules-check" { } ''
+            ${lib.getExe floodgate} config check --config ${darwinConfigPath}
+            ${lib.getExe floodgate} config check --config ${homeConfigPath}
             touch $out
           '';
 
@@ -196,7 +196,7 @@
 
             baseMaintConfig = {
               enable = true;
-              package = resource-gate;
+              package = floodgate;
               maintenancePackage = idle-maintenance;
               lowDiskThresholdGib = 40;
               tasks = sampleTasks;
@@ -314,11 +314,11 @@
               ];
             };
           in
-          pkgs.runCommand "resource-gate-mk-shim-dir-check"
+          pkgs.runCommand "floodgate-mk-shim-dir-check"
             {
               env = {
                 SHIM_DIR = "${shimDir}";
-                RESOURCE_GATE_BIN = "${resource-gate}/bin/resource-gate";
+                FLOODGATE_BIN = "${floodgate}/bin/floodgate";
                 EXAMPLE_BUILD_FIXTURE = "${../tests/fixtures/shims/example-build.sh}";
               };
             }
@@ -330,7 +330,7 @@
       nixDevModules = {
         analysisShell = {
           enable = true;
-          name = "resource-gate-analysis";
+          name = "floodgate-analysis";
           languages = [ "rust" ];
           extraPackages = [
             pkgs.cargo
@@ -356,8 +356,8 @@
       };
 
       devshells.default = {
-        name = "resource-gate";
-        motd = "resource-gate devshell — run `menu` to list commands.";
+        name = "floodgate";
+        motd = "floodgate devshell — run `menu` to list commands.";
         packages = [
           pkgs.cargo
           pkgs.cargo-nextest
@@ -373,7 +373,7 @@
           {
             category = "build";
             name = "build";
-            help = "Build the resource-gate crate";
+            help = "Build the floodgate crate";
             command = "cargo build";
           }
 

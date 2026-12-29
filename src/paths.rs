@@ -27,7 +27,7 @@ impl GatePaths {
         status_override: Option<PathBuf>,
         fifo_override: Option<PathBuf>,
     ) -> Self {
-        let explicit_runtime_dir = env_path("RESOURCE_GATE_RUNTIME_DIR").or(config_runtime_dir);
+        let explicit_runtime_dir = env_path("FLOODGATE_RUNTIME_DIR").or(config_runtime_dir);
         let state_dir = default_state_dir();
         let runtime_dir = explicit_runtime_dir
             .clone()
@@ -35,15 +35,15 @@ impl GatePaths {
         let status_base_dir = explicit_runtime_dir.unwrap_or(state_dir);
 
         let socket_path = socket_override
-            .or_else(|| env_path("RESOURCE_GATE_SOCKET"))
+            .or_else(|| env_path("FLOODGATE_SOCKET"))
             .unwrap_or_else(|| runtime_dir.join("daemon.sock"));
 
         let status_file = status_override
-            .or_else(|| env_path("RESOURCE_GATE_STATUS_FILE"))
+            .or_else(|| env_path("FLOODGATE_STATUS_FILE"))
             .unwrap_or_else(|| status_base_dir.join("status.json"));
 
         let jobserver_fifo = fifo_override
-            .or_else(|| env_path("RESOURCE_GATE_JOBSERVER_FIFO"))
+            .or_else(|| env_path("FLOODGATE_JOBSERVER_FIFO"))
             .unwrap_or_else(|| runtime_dir.join("jobserver.fifo"));
 
         Self {
@@ -77,17 +77,17 @@ fn env_path(var: &str) -> Option<PathBuf> {
 
 fn default_state_dir() -> PathBuf {
     if let Some(xdg_state) = env_path("XDG_STATE_HOME") {
-        return xdg_state.join("resource-gate");
+        return xdg_state.join("floodgate");
     }
     if let Some(home) = env_path("HOME") {
-        return home.join(".local/state/resource-gate");
+        return home.join(".local/state/floodgate");
     }
-    PathBuf::from("/tmp/resource-gate")
+    PathBuf::from("/tmp/floodgate")
 }
 
 fn default_runtime_dir(fallback_state_dir: &Path) -> PathBuf {
     if let Some(xdg_runtime) = env_path("XDG_RUNTIME_DIR") {
-        return xdg_runtime.join("resource-gate");
+        return xdg_runtime.join("floodgate");
     }
     fallback_state_dir.to_path_buf()
 }
@@ -98,12 +98,12 @@ mod tests {
 
     #[test]
     fn config_runtime_dir_routes_all_three_paths() {
-        let dir = PathBuf::from("/tmp/resource-gate-custom-test");
+        let dir = PathBuf::from("/tmp/floodgate-custom-test");
         let paths = GatePaths::resolve_with_runtime_dir(Some(dir.clone()), None, None, None);
-        if env_path("RESOURCE_GATE_RUNTIME_DIR").is_none()
-            && env_path("RESOURCE_GATE_SOCKET").is_none()
-            && env_path("RESOURCE_GATE_STATUS_FILE").is_none()
-            && env_path("RESOURCE_GATE_JOBSERVER_FIFO").is_none()
+        if env_path("FLOODGATE_RUNTIME_DIR").is_none()
+            && env_path("FLOODGATE_SOCKET").is_none()
+            && env_path("FLOODGATE_STATUS_FILE").is_none()
+            && env_path("FLOODGATE_JOBSERVER_FIFO").is_none()
         {
             assert_eq!(paths.socket_path, dir.join("daemon.sock"));
             assert_eq!(paths.status_file, dir.join("status.json"));

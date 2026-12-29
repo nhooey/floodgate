@@ -5,7 +5,7 @@
 }:
 let
   yamlFormat = pkgs.formats.yaml { };
-  defaultGatePkg = self.packages.${pkgs.stdenv.hostPlatform.system}.resource-gate;
+  defaultGatePkg = self.packages.${pkgs.stdenv.hostPlatform.system}.floodgate;
   defaultMaintenancePkg = self.packages.${pkgs.stdenv.hostPlatform.system}.idle-maintenance;
 
   taskSubmodule = lib.types.submodule (
@@ -100,7 +100,7 @@ let
       package = lib.mkOption {
         type = lib.types.package;
         default = defaultGatePkg;
-        description = "The resource-gate package providing idle admission control.";
+        description = "The floodgate package providing idle admission control.";
       };
 
       maintenancePackage = lib.mkOption {
@@ -124,7 +124,7 @@ let
       minHumanIdle = lib.mkOption {
         type = lib.types.str;
         default = "10m";
-        description = "Minimum continuous human-idle duration passed to resource-gate --min-human-idle.";
+        description = "Minimum continuous human-idle duration passed to floodgate --min-human-idle.";
       };
 
       requireAcPower = lib.mkOption {
@@ -142,19 +142,19 @@ let
       noTaskpolicy = lib.mkOption {
         type = lib.types.bool;
         default = false;
-        description = "Pass --no-taskpolicy to resource-gate run on macOS.";
+        description = "Pass --no-taskpolicy to floodgate run on macOS.";
       };
 
       socketPath = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Optional override for the resource-gate daemon Unix domain socket path.";
+        description = "Optional override for the floodgate daemon Unix domain socket path.";
       };
 
       statusFile = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
-        description = "Optional override for the resource-gate daemon atomic JSON status file path.";
+        description = "Optional override for the floodgate daemon atomic JSON status file path.";
       };
 
       stateDir = lib.mkOption {
@@ -219,7 +219,7 @@ let
         schema_version = 1;
         disk_check_path = cfg.diskCheckPath;
         gate = {
-          resource_gate_bin = lib.getExe cfg.package;
+          floodgate_bin = lib.getExe cfg.package;
           min_human_idle = cfg.minHumanIdle;
           require_ac = cfg.requireAcPower;
           headless_is_idle = cfg.headlessIsIdle;
@@ -272,7 +272,7 @@ let
       (lib.getExe cfg.maintenancePackage)
       "--config"
       "${configFile}"
-      "--resource-gate-bin"
+      "--floodgate-bin"
       (lib.getExe cfg.package)
     ]
     ++ lib.optionals (cfg.stateDir != null) [

@@ -272,7 +272,7 @@ mod platform {
         on_change: Option<Box<dyn Fn() + Send + Sync>>,
     ) -> Option<MemoryPressureWatcher> {
         let queue = DispatchQueue::new(
-            "io.nhooey.resource-gate.memorypressure",
+            "io.nhooey.floodgate.memorypressure",
             DispatchQueueAttr::SERIAL,
         );
         let mask = (dispatch_source_memorypressure_flags_t::DISPATCH_MEMORYPRESSURE_NORMAL.0
