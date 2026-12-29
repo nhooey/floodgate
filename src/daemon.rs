@@ -1,8 +1,8 @@
 use crate::core::{
-    CapOverride, CompiledEventQuery, ControllerState, EventEpisodeTracker, EventRingBuffer,
-    GateDomainEvent, GateEvent, GateEventPayload, GateState, IdleAdmissionRequest, JobProvenance,
+    CompiledEventQuery, ControllerState, EventEpisodeTracker, EventRingBuffer, GateDomainEvent,
+    GateEvent, GateEventPayload, GateState, IdleAdmissionRequest, JobProvenance, OverridePatch,
     PolicyConfig, PriorityClass, QosTier, QueuedRequest, ReplaySlice, ResourceBudget, SlotRole,
-    SubscriberCooldown, TelemetrySnapshot, compute_budget, step,
+    SubscriberCooldown, TelemetrySnapshot, compute_budget, step, validate_override_safety,
 };
 use crate::idle::{IdleTelemetry, IdleTelemetrySnapshot, NativeIdleTelemetry};
 use crate::jobserver::FifoJobserver;
@@ -97,6 +97,31 @@ enum DaemonCommand {
         heavy_slots: Option<usize>,
         jobserver_tokens: Option<usize>,
         reset: bool,
+        reply: oneshot::Sender<ServerMessage>,
+    },
+    SetOverride {
+        patch: OverridePatch,
+        reply: oneshot::Sender<ServerMessage>,
+    },
+    ClearOverride {
+        reset_all: bool,
+        resume_classes: Vec<PriorityClass>,
+        actor: String,
+        reason: String,
+        reply: oneshot::Sender<ServerMessage>,
+    },
+    Reprioritize {
+        request_id: u64,
+        priority_class: Option<PriorityClass>,
+        allow_backfill: Option<bool>,
+        actor: String,
+        reason: String,
+        reply: oneshot::Sender<ServerMessage>,
+    },
+    CancelQueued {
+        request_id: u64,
+        actor: String,
+        reason: String,
         reply: oneshot::Sender<ServerMessage>,
     },
     Subscribe {
@@ -411,6 +436,46 @@ impl DaemonActor {
         }
     }
 
+    fn prune_expired_overrides(&mut self, ts_ms: u64) -> Vec<GateEvent> {
+        let (pruned, expired) = self.state.overrides.prune_expired(ts_ms);
+        if expired.is_empty() {
+            return Vec::new();
+        }
+        let prev_budget = self.budget.clone();
+        let updated_state = self.state.with_overrides(pruned);
+        let new_budget = compute_budget(
+            &self.topology,
+            &self.controller,
+            &self.config.policy,
+            &updated_state.overrides,
+            updated_state.active_holders.len(),
+            updated_state.queue_head_wait_ms(ts_ms),
+        );
+        let (next_state, events) = updated_state.on_budget_update_with_policy(
+            Some(&prev_budget),
+            &new_budget,
+            ts_ms,
+            &self.config.policy.priority,
+            &self.config.policy.health.opaque_worker_tools,
+        );
+        self.state = next_state;
+        self.budget = new_budget;
+        let _ = self.jobserver.resize(self.budget.jobserver_token_target);
+        resize_active_slot_fifos(&mut self.slot_fifos, &self.state, &self.budget);
+        for item in expired {
+            self.emit_domain_event(
+                ts_ms,
+                GateEventPayload::SupervisorChanged {
+                    action: "override_expired".to_string(),
+                    actor: item.actor,
+                    reason: item.reason,
+                    detail: format!("{} lease expired", item.field),
+                },
+            );
+        }
+        events
+    }
+
     fn publish(&self) {
         let snapshot = build_status_snapshot(
             self.daemon_pid,
@@ -512,7 +577,7 @@ impl DaemonActor {
                         }
                     }
                 }
-                GateEvent::NotifyQueued { .. } => {}
+                GateEvent::NotifyQueued { .. } | GateEvent::CancelQueued { .. } => {}
             }
         }
 
@@ -534,7 +599,8 @@ impl DaemonActor {
 
     fn handle_command(&mut self, cmd: DaemonCommand) {
         let ts_ms = self.current_timestamp_ms();
-        let (pending_events, direct_reply) = match cmd {
+        let mut pending_events = self.prune_expired_overrides(ts_ms);
+        let (cmd_events, direct_reply) = match cmd {
             DaemonCommand::Acquire {
                 client_id,
                 pid,
@@ -564,6 +630,9 @@ impl DaemonActor {
                         ancestor_pid,
                     };
                     outbox.send_decision(msg);
+                    if !pending_events.is_empty() {
+                        self.apply_post_transition(pending_events, None, ts_ms);
+                    }
                     return;
                 }
                 self.clients.insert(client_id, outbox);
@@ -584,7 +653,7 @@ impl DaemonActor {
                     &self.topology,
                     &self.controller,
                     &self.config.policy,
-                    &self.state.cap_override,
+                    &self.state.overrides,
                     self.state.active_holders.len(),
                     self.state.queue_head_wait_ms(enqueued_at_ms),
                 );
@@ -637,7 +706,7 @@ impl DaemonActor {
                     &self.topology,
                     &self.controller,
                     &self.config.policy,
-                    &self.state.cap_override,
+                    &self.state.overrides,
                     self.state.active_holders.len(),
                     self.state.queue_head_wait_ms(ts_ms),
                 );
@@ -684,7 +753,10 @@ impl DaemonActor {
                             fifo_tokens: Some(fifo_tokens),
                         }
                     }
-                    Ok(GateEvent::NotifyQueued { reason, .. }) => ServerMessage::Denied { reason },
+                    Ok(
+                        GateEvent::NotifyQueued { reason, .. }
+                        | GateEvent::CancelQueued { reason, .. },
+                    ) => ServerMessage::Denied { reason },
                     Ok(GateEvent::Promote { .. } | GateEvent::SetBackgroundQos { .. }) => {
                         ServerMessage::Denied {
                             reason: "unexpected promotion for idle lease".to_string(),
@@ -722,7 +794,7 @@ impl DaemonActor {
                     &self.topology,
                     &self.controller,
                     &self.config.policy,
-                    &self.state.cap_override,
+                    &self.state.overrides,
                     active_after,
                     self.state.queue_head_wait_ms(ts_ms),
                 );
@@ -760,22 +832,30 @@ impl DaemonActor {
                 reset,
                 reply,
             } => {
-                let next_override = if reset {
-                    CapOverride::default()
-                } else {
-                    CapOverride {
-                        heavy_slots: heavy_slots.or(self.state.cap_override.heavy_slots),
-                        jobserver_tokens: jobserver_tokens
-                            .or(self.state.cap_override.jobserver_tokens),
-                    }
+                // Legacy `SetCap` keeps wire compatibility: records a default-TTL lease while
+                // `compute_budget` clamps effective caps to safety limits under Pressured/Critical.
+                let patch = OverridePatch {
+                    heavy_slots,
+                    jobserver_tokens,
+                    reset_all: reset,
+                    ttl_ms: None,
+                    actor: "cli".to_string(),
+                    reason: String::new(),
+                    ..OverridePatch::default()
                 };
+                let next_overrides = self.state.overrides.apply_overrides(
+                    &patch,
+                    ts_ms,
+                    self.config.policy.supervisor.default_override_ttl_ms,
+                    self.config.policy.supervisor.max_override_ttl_ms,
+                );
                 let prev_budget = self.budget.clone();
-                let updated_state = self.state.with_cap_override(next_override);
+                let updated_state = self.state.with_overrides(next_overrides);
                 let new_budget = compute_budget(
                     &self.topology,
                     &self.controller,
                     &self.config.policy,
-                    &updated_state.cap_override,
+                    &updated_state.overrides,
                     updated_state.active_holders.len(),
                     updated_state.queue_head_wait_ms(ts_ms),
                 );
@@ -809,6 +889,266 @@ impl DaemonActor {
                     jobserver_token_target: self.budget.jobserver_token_target,
                 };
                 (events, Some((reply, msg)))
+            }
+            DaemonCommand::SetOverride { patch, reply } => {
+                if let Err(err) = validate_override_safety(
+                    &patch,
+                    &self.topology,
+                    &self.controller,
+                    &self.config.policy,
+                ) {
+                    let _ = reply.send(ServerMessage::Error { message: err });
+                    if !pending_events.is_empty() {
+                        self.apply_post_transition(pending_events, None, ts_ms);
+                    }
+                    return;
+                }
+                let next_overrides = self.state.overrides.apply_overrides(
+                    &patch,
+                    ts_ms,
+                    self.config.policy.supervisor.default_override_ttl_ms,
+                    self.config.policy.supervisor.max_override_ttl_ms,
+                );
+                let prev_budget = self.budget.clone();
+                let updated_state = self.state.with_overrides(next_overrides);
+                let new_budget = compute_budget(
+                    &self.topology,
+                    &self.controller,
+                    &self.config.policy,
+                    &updated_state.overrides,
+                    updated_state.active_holders.len(),
+                    updated_state.queue_head_wait_ms(ts_ms),
+                );
+                let (next_state, events) = updated_state.on_budget_update_with_policy(
+                    Some(&prev_budget),
+                    &new_budget,
+                    ts_ms,
+                    &self.config.policy.priority,
+                    &self.config.policy.health.opaque_worker_tools,
+                );
+                self.state = next_state;
+                self.budget = new_budget;
+                let _ = self.jobserver.resize(self.budget.jobserver_token_target);
+                resize_active_slot_fifos(&mut self.slot_fifos, &self.state, &self.budget);
+
+                let action = if !patch.pause_classes.is_empty()
+                    && patch.heavy_slots.is_none()
+                    && patch.primary_slots.is_none()
+                    && patch.backfill_slots.is_none()
+                    && patch.jobserver_tokens.is_none()
+                {
+                    "pause"
+                } else {
+                    "set_override"
+                };
+                let actor = if patch.actor.trim().is_empty() {
+                    "cli".to_string()
+                } else {
+                    patch.actor.trim().to_string()
+                };
+                let paused_list: Vec<String> = self
+                    .state
+                    .overrides
+                    .pause_classes
+                    .keys()
+                    .map(ToString::to_string)
+                    .collect();
+                let detail = format!(
+                    "heavy_slots={}, primary_slots={}, backfill_slots={}, jobserver_tokens={}, paused=[{}]",
+                    self.budget.heavy_slot_limit,
+                    self.budget.primary_slot_limit,
+                    self.budget.backfill_slot_limit,
+                    self.budget.jobserver_token_target,
+                    paused_list.join(","),
+                );
+                self.emit_domain_event(
+                    ts_ms,
+                    GateEventPayload::SupervisorChanged {
+                        action: action.to_string(),
+                        actor,
+                        reason: patch.reason.trim().to_string(),
+                        detail,
+                    },
+                );
+                let msg = ServerMessage::OverridesUpdated {
+                    heavy_slot_limit: self.budget.heavy_slot_limit,
+                    primary_slot_limit: self.budget.primary_slot_limit,
+                    backfill_slot_limit: self.budget.backfill_slot_limit,
+                    jobserver_token_target: self.budget.jobserver_token_target,
+                    overrides: Box::new(self.state.overrides.clone()),
+                };
+                (events, Some((reply, msg)))
+            }
+            DaemonCommand::ClearOverride {
+                reset_all,
+                resume_classes,
+                actor,
+                reason,
+                reply,
+            } => {
+                let patch = OverridePatch {
+                    reset_all,
+                    resume_classes: resume_classes.clone(),
+                    actor: actor.clone(),
+                    reason: reason.clone(),
+                    ..OverridePatch::default()
+                };
+                let next_overrides = self.state.overrides.apply_overrides(
+                    &patch,
+                    ts_ms,
+                    self.config.policy.supervisor.default_override_ttl_ms,
+                    self.config.policy.supervisor.max_override_ttl_ms,
+                );
+                let prev_budget = self.budget.clone();
+                let updated_state = self.state.with_overrides(next_overrides);
+                let new_budget = compute_budget(
+                    &self.topology,
+                    &self.controller,
+                    &self.config.policy,
+                    &updated_state.overrides,
+                    updated_state.active_holders.len(),
+                    updated_state.queue_head_wait_ms(ts_ms),
+                );
+                let (next_state, events) = updated_state.on_budget_update_with_policy(
+                    Some(&prev_budget),
+                    &new_budget,
+                    ts_ms,
+                    &self.config.policy.priority,
+                    &self.config.policy.health.opaque_worker_tools,
+                );
+                self.state = next_state;
+                self.budget = new_budget;
+                let _ = self.jobserver.resize(self.budget.jobserver_token_target);
+                resize_active_slot_fifos(&mut self.slot_fifos, &self.state, &self.budget);
+
+                let action = if reset_all {
+                    "reset_override"
+                } else {
+                    "resume"
+                };
+                let actor = if actor.trim().is_empty() {
+                    "cli".to_string()
+                } else {
+                    actor.trim().to_string()
+                };
+                let detail = if reset_all {
+                    "cleared all overrides".to_string()
+                } else {
+                    let classes: Vec<String> =
+                        resume_classes.iter().map(ToString::to_string).collect();
+                    format!("resumed classes [{}]", classes.join(","))
+                };
+                self.emit_domain_event(
+                    ts_ms,
+                    GateEventPayload::SupervisorChanged {
+                        action: action.to_string(),
+                        actor,
+                        reason: reason.trim().to_string(),
+                        detail,
+                    },
+                );
+                let msg = ServerMessage::OverridesUpdated {
+                    heavy_slot_limit: self.budget.heavy_slot_limit,
+                    primary_slot_limit: self.budget.primary_slot_limit,
+                    backfill_slot_limit: self.budget.backfill_slot_limit,
+                    jobserver_token_target: self.budget.jobserver_token_target,
+                    overrides: Box::new(self.state.overrides.clone()),
+                };
+                (events, Some((reply, msg)))
+            }
+            DaemonCommand::Reprioritize {
+                request_id,
+                priority_class,
+                allow_backfill,
+                actor,
+                reason,
+                reply,
+            } => {
+                let budget = self.budget.clone();
+                match self.state.reprioritize(
+                    request_id,
+                    priority_class,
+                    allow_backfill,
+                    &budget,
+                    ts_ms,
+                    &self.config.policy.priority,
+                    &self.config.policy.health.opaque_worker_tools,
+                ) {
+                    Ok((next_state, events, updated)) => {
+                        self.state = next_state;
+                        let actor = if actor.trim().is_empty() {
+                            "cli".to_string()
+                        } else {
+                            actor.trim().to_string()
+                        };
+                        let detail = format!(
+                            "request #{request_id} -> class={}, allow_backfill={}",
+                            updated.priority_class, updated.allow_backfill
+                        );
+                        self.emit_domain_event(
+                            ts_ms,
+                            GateEventPayload::SupervisorChanged {
+                                action: "reprioritize".to_string(),
+                                actor,
+                                reason: reason.trim().to_string(),
+                                detail: detail.clone(),
+                            },
+                        );
+                        (
+                            events,
+                            Some((reply, ServerMessage::QueueUpdated { request_id, detail })),
+                        )
+                    }
+                    Err(message) => (Vec::new(), Some((reply, ServerMessage::Error { message }))),
+                }
+            }
+            DaemonCommand::CancelQueued {
+                request_id,
+                actor,
+                reason,
+                reply,
+            } => {
+                let budget = self.budget.clone();
+                let cancel_reason = if reason.trim().is_empty() {
+                    "canceled by supervisor".to_string()
+                } else {
+                    reason.trim().to_string()
+                };
+                match self.state.cancel_queued(
+                    request_id,
+                    cancel_reason.clone(),
+                    &budget,
+                    ts_ms,
+                    &self.config.policy.priority,
+                    &self.config.policy.health.opaque_worker_tools,
+                ) {
+                    Ok((next_state, events, removed)) => {
+                        self.state = next_state;
+                        let actor = if actor.trim().is_empty() {
+                            "cli".to_string()
+                        } else {
+                            actor.trim().to_string()
+                        };
+                        let detail = format!(
+                            "canceled queued request #{request_id} ({})",
+                            removed.command
+                        );
+                        self.emit_domain_event(
+                            ts_ms,
+                            GateEventPayload::SupervisorChanged {
+                                action: "cancel".to_string(),
+                                actor,
+                                reason: cancel_reason,
+                                detail: detail.clone(),
+                            },
+                        );
+                        (
+                            events,
+                            Some((reply, ServerMessage::QueueUpdated { request_id, detail })),
+                        )
+                    }
+                    Err(message) => (Vec::new(), Some((reply, ServerMessage::Error { message }))),
+                }
             }
             DaemonCommand::Subscribe {
                 client_id,
@@ -846,6 +1186,9 @@ impl DaemonActor {
                     replay,
                     rx,
                 }));
+                if !pending_events.is_empty() {
+                    self.apply_post_transition(pending_events, None, ts_ms);
+                }
                 return;
             }
             DaemonCommand::SubscriberStats {
@@ -862,16 +1205,23 @@ impl DaemonActor {
                     sub.lagged_events = sub.lagged_events.saturating_add(lagged_delta);
                     self.publish();
                 }
+                if !pending_events.is_empty() {
+                    self.apply_post_transition(pending_events, None, ts_ms);
+                }
                 return;
             }
             DaemonCommand::Unsubscribe { client_id } => {
                 if self.subscribers.remove(&client_id).is_some() {
                     self.publish();
                 }
+                if !pending_events.is_empty() {
+                    self.apply_post_transition(pending_events, None, ts_ms);
+                }
                 return;
             }
         };
 
+        pending_events.extend(cmd_events);
         self.apply_post_transition(pending_events, direct_reply, ts_ms);
     }
 
@@ -924,22 +1274,25 @@ impl DaemonActor {
             );
         }
 
+        let mut events = self.prune_expired_overrides(ts_ms);
+
         let prev_budget = self.budget.clone();
         let new_budget = compute_budget(
             &self.topology,
             &self.controller,
             &self.config.policy,
-            &self.state.cap_override,
+            &self.state.overrides,
             self.state.active_holders.len(),
             self.state.queue_head_wait_ms(ts_ms),
         );
-        let (next_state, events) = self.state.on_budget_update_with_policy(
+        let (next_state, tick_events) = self.state.on_budget_update_with_policy(
             Some(&prev_budget),
             &new_budget,
             ts_ms,
             &self.config.policy.priority,
             &self.config.policy.health.opaque_worker_tools,
         );
+        events.extend(tick_events);
         self.state = next_state;
         self.budget = new_budget;
         let _ = self.jobserver.resize(self.budget.jobserver_token_target);
@@ -987,7 +1340,7 @@ impl DaemonActor {
             if recovered > 0 {
                 let js_status = self
                     .jobserver
-                    .status(self.state.cap_override.jobserver_tokens);
+                    .status(self.state.overrides.jobserver_tokens_value());
                 self.emit_domain_event(
                     ts_ms,
                     GateEventPayload::JobserverLeaksRecovered {
@@ -1050,7 +1403,7 @@ pub async fn run_daemon_async(
         &topology,
         &controller,
         &config.policy,
-        &state.cap_override,
+        &state.overrides,
         state.active_holders.len(),
         state.queue_head_wait_ms(last_sample.timestamp_ms),
     );
@@ -1284,6 +1637,11 @@ fn dispatch_events(
                     });
                 }
             }
+            GateEvent::CancelQueued { id, reason } => {
+                if let Some(mut outbox) = clients.remove(&id) {
+                    outbox.send_decision(ServerMessage::Denied { reason });
+                }
+            }
         }
     }
 }
@@ -1361,6 +1719,111 @@ async fn handle_client_connection_async(
                     heavy_slots,
                     jobserver_tokens,
                     reset,
+                    reply: reply_tx,
+                })
+                .await
+                .is_ok()
+            {
+                if let Ok(Ok(msg)) = tokio::time::timeout(Duration::from_secs(5), reply_rx).await {
+                    let _ = send_json_line_async(&mut framed, &msg).await;
+                }
+            }
+        }
+        ClientRequest::SetOverride {
+            heavy_slots,
+            primary_slots,
+            backfill_slots,
+            jobserver_tokens,
+            pause_classes,
+            ttl_ms,
+            actor,
+            reason,
+        } => {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            let patch = OverridePatch {
+                heavy_slots,
+                primary_slots,
+                backfill_slots,
+                jobserver_tokens,
+                pause_classes,
+                resume_classes: Vec::new(),
+                reset_all: false,
+                ttl_ms,
+                actor,
+                reason,
+            };
+            if tx
+                .send(DaemonCommand::SetOverride {
+                    patch,
+                    reply: reply_tx,
+                })
+                .await
+                .is_ok()
+            {
+                if let Ok(Ok(msg)) = tokio::time::timeout(Duration::from_secs(5), reply_rx).await {
+                    let _ = send_json_line_async(&mut framed, &msg).await;
+                }
+            }
+        }
+        ClientRequest::ClearOverride {
+            reset_all,
+            resume_classes,
+            actor,
+            reason,
+        } => {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .send(DaemonCommand::ClearOverride {
+                    reset_all,
+                    resume_classes,
+                    actor,
+                    reason,
+                    reply: reply_tx,
+                })
+                .await
+                .is_ok()
+            {
+                if let Ok(Ok(msg)) = tokio::time::timeout(Duration::from_secs(5), reply_rx).await {
+                    let _ = send_json_line_async(&mut framed, &msg).await;
+                }
+            }
+        }
+        ClientRequest::Reprioritize {
+            request_id,
+            priority_class,
+            allow_backfill,
+            actor,
+            reason,
+        } => {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .send(DaemonCommand::Reprioritize {
+                    request_id,
+                    priority_class,
+                    allow_backfill,
+                    actor,
+                    reason,
+                    reply: reply_tx,
+                })
+                .await
+                .is_ok()
+            {
+                if let Ok(Ok(msg)) = tokio::time::timeout(Duration::from_secs(5), reply_rx).await {
+                    let _ = send_json_line_async(&mut framed, &msg).await;
+                }
+            }
+        }
+        ClientRequest::CancelQueued {
+            request_id,
+            actor,
+            reason,
+        } => {
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx
+                .send(DaemonCommand::CancelQueued {
+                    request_id,
+                    actor,
+                    reason,
                     reply: reply_tx,
                 })
                 .await
@@ -1749,12 +2212,12 @@ fn build_status_snapshot(
             backfill_limit: budget.backfill_slot_limit,
             backfill_blocked_reason: budget.backfill_block_reason.clone(),
             queued: state.queue.len(),
-            cap_override: state.cap_override.heavy_slots,
+            cap_override: state.overrides.heavy_slots_value(),
             estimated_slot_duration_ms: state.median_slot_duration_ms(),
             holders: state.active_holders.clone(),
             queue: state.queue.clone(),
         },
-        jobserver: jobserver.status(state.cap_override.jobserver_tokens),
+        jobserver: jobserver.status(state.overrides.jobserver_tokens_value()),
         pressure: PressureStatus {
             state: controller.state,
             since_ms: controller.since_ms,
@@ -1773,6 +2236,7 @@ fn build_status_snapshot(
             .admission_block_reason
             .as_ref()
             .map(ToString::to_string),
+        overrides: state.overrides.clone(),
         subscribers,
     }
 }

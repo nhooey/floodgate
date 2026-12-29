@@ -1,7 +1,7 @@
 use crate::core::{
     GateDomainEvent, HardwareTopology, Holder, HolderSummary, JobProvenance, MemoryPressure,
-    PressureSignals, PressureState, PriorityClass, QosTier, QueueBlockReason, QueuedRequest,
-    SlotRole, TelemetrySnapshot, ThermalState,
+    PolicyOverrideSet, PressureSignals, PressureState, PriorityClass, QosTier, QueueBlockReason,
+    QueuedRequest, SlotRole, TelemetrySnapshot, ThermalState,
 };
 use crate::idle::{HumanIdleReading, PowerSource};
 use serde::{Deserialize, Serialize};
@@ -50,6 +50,52 @@ pub enum ClientRequest {
         jobserver_tokens: Option<usize>,
         #[serde(default)]
         reset: bool,
+    },
+    SetOverride {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        heavy_slots: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        primary_slots: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backfill_slots: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        jobserver_tokens: Option<usize>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pause_classes: Vec<PriorityClass>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_ms: Option<u64>,
+        #[serde(default)]
+        actor: String,
+        #[serde(default)]
+        reason: String,
+    },
+    ClearOverride {
+        #[serde(default)]
+        reset_all: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        resume_classes: Vec<PriorityClass>,
+        #[serde(default)]
+        actor: String,
+        #[serde(default)]
+        reason: String,
+    },
+    Reprioritize {
+        request_id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority_class: Option<PriorityClass>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_backfill: Option<bool>,
+        #[serde(default)]
+        actor: String,
+        #[serde(default)]
+        reason: String,
+    },
+    CancelQueued {
+        request_id: u64,
+        #[serde(default)]
+        actor: String,
+        #[serde(default)]
+        reason: String,
     },
     Subscribe {
         /// Optional CEL boolean predicate filtering delivered events (defaults to `"true"`).
@@ -111,6 +157,17 @@ pub enum ServerMessage {
     CapUpdated {
         heavy_slot_limit: usize,
         jobserver_token_target: usize,
+    },
+    OverridesUpdated {
+        heavy_slot_limit: usize,
+        primary_slot_limit: usize,
+        backfill_slot_limit: usize,
+        jobserver_token_target: usize,
+        overrides: Box<PolicyOverrideSet>,
+    },
+    QueueUpdated {
+        request_id: u64,
+        detail: String,
     },
     Subscribed {
         subscriber_id: u64,
@@ -218,6 +275,8 @@ pub struct StatusSnapshot {
     pub topology: HardwareTopology,
     pub recommended_qos: QosTier,
     pub admission_blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "PolicyOverrideSet::is_empty")]
+    pub overrides: PolicyOverrideSet,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subscribers: Vec<SubscriberSummary>,
 }

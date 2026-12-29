@@ -764,7 +764,7 @@ pub fn step(
 
 #[cfg(test)]
 mod tests {
-    use super::super::budget::{AdmissionBlockReason, CapOverride, compute_budget};
+    use super::super::budget::{AdmissionBlockReason, PolicyOverrideSet, compute_budget};
     use super::super::test_helpers::*;
     use super::super::types::{LegacyStaticThresholds, QosTier};
     use super::*;
@@ -785,7 +785,7 @@ mod tests {
         let (ctrl, _) = advance_seconds(ctrl, snap, &topo, &cfg, 5, 0, 0);
 
         assert_eq!(ctrl.state, PressureState::Elevated);
-        let budget = compute_budget(&topo, &ctrl, &cfg, &CapOverride::default(), 0, None);
+        let budget = compute_budget(&topo, &ctrl, &cfg, &PolicyOverrideSet::default(), 0, None);
         assert_eq!(budget.heavy_slot_limit, 1);
         // floor(10 * 0.5) = 5 tokens.
         assert_eq!(budget.jobserver_token_target, 5);
@@ -810,7 +810,7 @@ mod tests {
             "expected Pressured or Critical, got {:?}",
             ctrl.state
         );
-        let budget = compute_budget(&topo, &ctrl, &cfg, &CapOverride::default(), 0, None);
+        let budget = compute_budget(&topo, &ctrl, &cfg, &PolicyOverrideSet::default(), 0, None);
         assert_eq!(budget.heavy_slot_limit, 0);
         assert!(matches!(
             budget.admission_block_reason,
@@ -949,7 +949,7 @@ mod tests {
         let ctrl = ControllerState::new(&snap, &topo, &cfg);
         let (ctrl, _) = advance_seconds(ctrl, snap, &topo, &cfg, 6, 0, 0);
         assert_eq!(ctrl.state, PressureState::Pressured);
-        let budget = compute_budget(&topo, &ctrl, &cfg, &CapOverride::default(), 0, None);
+        let budget = compute_budget(&topo, &ctrl, &cfg, &PolicyOverrideSet::default(), 0, None);
         assert_eq!(budget.heavy_slot_limit, 0);
     }
 
@@ -981,7 +981,7 @@ mod tests {
         let snap0 = nominal_telemetry(1_000);
         let ctrl = ControllerState::new(&snap0, &topo, &cfg);
 
-        let b_cold = compute_budget(&topo, &ctrl, &cfg, &CapOverride::default(), 0, None);
+        let b_cold = compute_budget(&topo, &ctrl, &cfg, &PolicyOverrideSet::default(), 0, None);
         assert_eq!(b_cold.heavy_slot_limit, 0);
         assert!(matches!(
             b_cold.admission_block_reason,
@@ -989,7 +989,7 @@ mod tests {
         ));
 
         let (ctrl, _) = advance_seconds(ctrl, snap0, &topo, &cfg, 5, 0, 0);
-        let b_warm = compute_budget(&topo, &ctrl, &cfg, &CapOverride::default(), 0, None);
+        let b_warm = compute_budget(&topo, &ctrl, &cfg, &PolicyOverrideSet::default(), 0, None);
         assert_eq!(b_warm.heavy_slot_limit, 2);
         assert_eq!(b_warm.admission_block_reason, None);
     }
@@ -1049,7 +1049,7 @@ mod tests {
             "live 2026-12-12 fixture should classify Pressured or worse, got {:?}",
             ctrl.state
         );
-        let budget = compute_budget(&topo, &ctrl, &cfg, &CapOverride::default(), 0, None);
+        let budget = compute_budget(&topo, &ctrl, &cfg, &PolicyOverrideSet::default(), 0, None);
         assert_eq!(budget.heavy_slot_limit, 0);
     }
 }
