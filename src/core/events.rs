@@ -463,6 +463,7 @@ mod tests {
             backfill_qos: QosTier::Default,
             admission_block_reason: None,
             backfill_block_reason: None,
+            paused_classes: BTreeSet::new(),
         };
 
         let mut state = GateState::new();

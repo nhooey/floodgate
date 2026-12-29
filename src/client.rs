@@ -1,8 +1,8 @@
 use crate::config::{RoleArgsConfig, RoleEnvConfig};
 use crate::core::{
     GateDomainEvent, GateEventPayload, HolderStallState, HolderSummary, IdleAdmissionRequest,
-    JobProvenance, MemoryPressure, PriorityClass, QosTier, SlotRole, ThermalState,
-    WorkerVisibility,
+    JobProvenance, MemoryPressure, PolicyOverrideSet, PriorityClass, QosTier, SlotRole,
+    ThermalState, WorkerVisibility,
 };
 use crate::epoch::{
     ProcessAncestor, collect_ancestors, resolve_initiator_from_ancestors,
@@ -291,6 +291,10 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
             None,
             true,
         ),
+        Ok(AcquireOutcome::Denied(reason)) => {
+            eprintln!("floodgate: request canceled/denied: {reason}");
+            return Ok(EX_TEMPFAIL);
+        }
         Err(err) if is_permission_denied(&err) => {
             eprintln!(
                 "floodgate: warning: permission denied connecting to {} ({err}); likely sandboxed — configure runtime_dir or FLOODGATE_RUNTIME_DIR, running directly",
@@ -432,6 +436,7 @@ struct AcquiredSlot {
 enum AcquireOutcome {
     Granted(AcquiredSlot),
     Reentrant { ancestor_slot_id: u64 },
+    Denied(String),
 }
 
 fn acquire_slot(
@@ -529,10 +534,15 @@ fn acquire_slot(
                     last_printed = notice;
                 }
             }
-            ServerMessage::Denied { reason } | ServerMessage::Error { message: reason } => {
-                return Err(io::Error::other(reason));
+            ServerMessage::Denied { reason } => {
+                return Ok(AcquireOutcome::Denied(reason));
+            }
+            ServerMessage::Error { message } => {
+                return Err(io::Error::other(message));
             }
             ServerMessage::CapUpdated { .. }
+            | ServerMessage::OverridesUpdated { .. }
+            | ServerMessage::QueueUpdated { .. }
             | ServerMessage::Subscribed { .. }
             | ServerMessage::Event { .. }
             | ServerMessage::Lagged { .. }
@@ -959,7 +969,154 @@ pub fn format_domain_event(event: &GateDomainEvent) -> String {
     format!("[#{}] {} {detail}", event.seq, event.kind())
 }
 
-/// Send a dynamic cap adjustment to the running daemon (used by `wave-supervisor` and CLI).
+/// Summary returned after updating or clearing supervisor overrides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverrideUpdateResponse {
+    pub heavy_slot_limit: usize,
+    pub primary_slot_limit: usize,
+    pub backfill_slot_limit: usize,
+    pub jobserver_token_target: usize,
+    pub overrides: PolicyOverrideSet,
+}
+
+fn send_control_request(socket_path: &Path, req: &ClientRequest) -> io::Result<ServerMessage> {
+    let mut stream = UnixStream::connect(socket_path)?;
+    let mut encoded =
+        serde_json::to_string(req).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    encoded.push('\n');
+    stream.write_all(encoded.as_bytes())?;
+    stream.flush()?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line)?;
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "daemon closed connection before replying",
+        ));
+    }
+    serde_json::from_str(line.trim()).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+/// Send a TTL-leased override update (`cap --ttl` or `pause <class> --ttl`).
+#[allow(clippy::too_many_arguments)]
+pub fn send_override_update(
+    socket_path: &Path,
+    heavy_slots: Option<usize>,
+    primary_slots: Option<usize>,
+    backfill_slots: Option<usize>,
+    jobserver_tokens: Option<usize>,
+    pause_classes: Vec<PriorityClass>,
+    ttl_ms: Option<u64>,
+    actor: String,
+    reason: String,
+) -> io::Result<OverrideUpdateResponse> {
+    let req = ClientRequest::SetOverride {
+        heavy_slots,
+        primary_slots,
+        backfill_slots,
+        jobserver_tokens,
+        pause_classes,
+        ttl_ms,
+        actor,
+        reason,
+    };
+    match send_control_request(socket_path, &req)? {
+        ServerMessage::OverridesUpdated {
+            heavy_slot_limit,
+            primary_slot_limit,
+            backfill_slot_limit,
+            jobserver_token_target,
+            overrides,
+        } => Ok(OverrideUpdateResponse {
+            heavy_slot_limit,
+            primary_slot_limit,
+            backfill_slot_limit,
+            jobserver_token_target,
+            overrides: *overrides,
+        }),
+        ServerMessage::Error { message } => Err(io::Error::other(message)),
+        other => Err(io::Error::other(format!("unexpected response: {other:?}"))),
+    }
+}
+
+/// Clear all overrides (`cap --reset`) or resume specific paused priority classes (`resume <class>`).
+pub fn send_clear_override(
+    socket_path: &Path,
+    reset_all: bool,
+    resume_classes: Vec<PriorityClass>,
+    actor: String,
+    reason: String,
+) -> io::Result<OverrideUpdateResponse> {
+    let req = ClientRequest::ClearOverride {
+        reset_all,
+        resume_classes,
+        actor,
+        reason,
+    };
+    match send_control_request(socket_path, &req)? {
+        ServerMessage::OverridesUpdated {
+            heavy_slot_limit,
+            primary_slot_limit,
+            backfill_slot_limit,
+            jobserver_token_target,
+            overrides,
+        } => Ok(OverrideUpdateResponse {
+            heavy_slot_limit,
+            primary_slot_limit,
+            backfill_slot_limit,
+            jobserver_token_target,
+            overrides: *overrides,
+        }),
+        ServerMessage::Error { message } => Err(io::Error::other(message)),
+        other => Err(io::Error::other(format!("unexpected response: {other:?}"))),
+    }
+}
+
+/// Reprioritize a queued waiter (`queue reprioritize`).
+pub fn send_reprioritize(
+    socket_path: &Path,
+    request_id: u64,
+    priority_class: Option<PriorityClass>,
+    allow_backfill: Option<bool>,
+    actor: String,
+    reason: String,
+) -> io::Result<String> {
+    let req = ClientRequest::Reprioritize {
+        request_id,
+        priority_class,
+        allow_backfill,
+        actor,
+        reason,
+    };
+    match send_control_request(socket_path, &req)? {
+        ServerMessage::QueueUpdated { detail, .. } => Ok(detail),
+        ServerMessage::Error { message } => Err(io::Error::other(message)),
+        other => Err(io::Error::other(format!("unexpected response: {other:?}"))),
+    }
+}
+
+/// Cancel a queued waiter (`queue cancel`), causing its waiting CLI process to exit cleanly.
+pub fn send_cancel_queued(
+    socket_path: &Path,
+    request_id: u64,
+    actor: String,
+    reason: String,
+) -> io::Result<String> {
+    let req = ClientRequest::CancelQueued {
+        request_id,
+        actor,
+        reason,
+    };
+    match send_control_request(socket_path, &req)? {
+        ServerMessage::QueueUpdated { detail, .. } => Ok(detail),
+        ServerMessage::Error { message } => Err(io::Error::other(message)),
+        other => Err(io::Error::other(format!("unexpected response: {other:?}"))),
+    }
+}
+
+/// Send a dynamic cap adjustment to the running daemon (legacy `SetCap` wire helper).
 pub fn send_cap_update(
     socket_path: &Path,
     heavy_slots: Option<usize>,
@@ -1218,6 +1375,31 @@ pub fn format_status(read: &DaemonStatusRead, json: bool) -> io::Result<String> 
                     ));
                 }
             }
+            if !s.overrides.is_empty() {
+                let mut parts = Vec::new();
+                if let Some(ref l) = s.overrides.heavy_slots {
+                    parts.push(format!("heavy_slots={}", l.value));
+                }
+                if let Some(ref l) = s.overrides.primary_slots {
+                    parts.push(format!("primary_slots={}", l.value));
+                }
+                if let Some(ref l) = s.overrides.backfill_slots {
+                    parts.push(format!("backfill_slots={}", l.value));
+                }
+                if let Some(ref l) = s.overrides.jobserver_tokens {
+                    parts.push(format!("jobserver_tokens={}", l.value));
+                }
+                if !s.overrides.pause_classes.is_empty() {
+                    let classes: Vec<String> = s
+                        .overrides
+                        .pause_classes
+                        .keys()
+                        .map(ToString::to_string)
+                        .collect();
+                    parts.push(format!("paused=[{}]", classes.join(",")));
+                }
+                out.push_str(&format!("\n  overrides:   {}", parts.join(", ")));
+            }
             if !s.subscribers.is_empty() {
                 out.push_str(&format!("\n  subscribers: {} active", s.subscribers.len()));
                 for sub in &s.subscribers {
@@ -1462,6 +1644,7 @@ mod tests {
             },
             recommended_qos: QosTier::Default,
             admission_blocked_reason: None,
+            overrides: PolicyOverrideSet::default(),
             subscribers: Vec::new(),
         };
 

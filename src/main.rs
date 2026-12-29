@@ -1,7 +1,8 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use floodgate::client::{
     RunOptions, SubscribeOptions, exit_code_from_i32, format_status, read_status,
-    run_gated_command, run_subscribe, send_cap_update,
+    run_gated_command, run_subscribe, send_cancel_queued, send_clear_override,
+    send_override_update, send_reprioritize,
 };
 use floodgate::config::Config;
 use floodgate::core::{ControllerState, PriorityClass, step};
@@ -75,6 +76,45 @@ enum ConfigCommands {
 
     /// Load and validate the YAML configuration file.
     Check,
+}
+
+#[derive(Subcommand, Debug)]
+enum QueueCommands {
+    /// Change a queued waiter's priority class and/or backfill eligibility.
+    Reprioritize {
+        /// Request ID shown in `floodgate status --json`.
+        request_id: u64,
+
+        /// New priority class (`interactive`, `normal`, `batch`, `idle`).
+        #[arg(long, value_enum)]
+        class: Option<CliRunClass>,
+
+        /// Override whether this queued waiter may take a backfill slot.
+        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
+        allow_backfill: Option<bool>,
+
+        /// Mandatory audit reason recorded in `supervisor.changed`.
+        #[arg(long)]
+        reason: String,
+
+        /// Actor label recorded in audit events (defaults to `cli`).
+        #[arg(long, default_value = "cli")]
+        actor: String,
+    },
+
+    /// Cancel a queued waiter cleanly without executing its command.
+    Cancel {
+        /// Request ID shown in `floodgate status --json`.
+        request_id: u64,
+
+        /// Mandatory audit reason delivered to the waiting client and recorded in `supervisor.changed`.
+        #[arg(long)]
+        reason: String,
+
+        /// Actor label recorded in audit events (defaults to `cli`).
+        #[arg(long, default_value = "cli")]
+        actor: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -159,19 +199,79 @@ enum Commands {
         json: bool,
     },
 
-    /// Dynamically adjust daemon heavy-slot or jobserver token caps (for wave-supervisor).
+    /// Dynamically adjust daemon slot or jobserver token caps with a bounded TTL lease.
     Cap {
         /// Override maximum heavy-command slots (0 holds new admissions).
         #[arg(long)]
         heavy_slots: Option<usize>,
 
+        /// Override primary heavy-command slots.
+        #[arg(long)]
+        primary_slots: Option<usize>,
+
+        /// Override backfill heavy-command slots.
+        #[arg(long)]
+        backfill_slots: Option<usize>,
+
         /// Override maximum jobserver tokens.
         #[arg(long)]
         jobserver_tokens: Option<usize>,
 
-        /// Clear all dynamic cap overrides and restore policy defaults.
+        /// Lease TTL before automatically restoring baseline policy (e.g. 5m, 15m).
+        #[arg(long)]
+        ttl: Option<String>,
+
+        /// Audit reason recorded on the override lease and `supervisor.changed` event.
+        #[arg(long, default_value = "")]
+        reason: String,
+
+        /// Actor label recorded in audit events (defaults to `cli`).
+        #[arg(long, default_value = "cli")]
+        actor: String,
+
+        /// Clear all dynamic overrides (caps and paused classes) and restore policy defaults.
         #[arg(long)]
         reset: bool,
+    },
+
+    /// Pause admission for a priority class with a mandatory TTL lease and audit reason.
+    Pause {
+        /// Priority class to pause (`interactive`, `normal`, `batch`/`bulk`, `idle`).
+        #[arg(value_enum)]
+        class: CliRunClass,
+
+        /// Mandatory lease TTL before automatically resuming admission (e.g. 5m, 15m).
+        #[arg(long)]
+        ttl: String,
+
+        /// Mandatory audit reason recorded in `status.json` and `supervisor.changed`.
+        #[arg(long)]
+        reason: String,
+
+        /// Actor label recorded in audit events (defaults to `cli`).
+        #[arg(long, default_value = "cli")]
+        actor: String,
+    },
+
+    /// Resume a paused priority class immediately.
+    Resume {
+        /// Priority class to resume (`interactive`, `normal`, `batch`/`bulk`, `idle`).
+        #[arg(value_enum)]
+        class: CliRunClass,
+
+        /// Optional audit reason recorded in `supervisor.changed`.
+        #[arg(long, default_value = "")]
+        reason: String,
+
+        /// Actor label recorded in audit events (defaults to `cli`).
+        #[arg(long, default_value = "cli")]
+        actor: String,
+    },
+
+    /// Reprioritize or cancel queued admission requests.
+    Queue {
+        #[command(subcommand)]
+        action: QueueCommands,
     },
 
     /// Inspect or validate YAML configuration.
@@ -455,7 +555,12 @@ fn main() -> ExitCode {
         }
         Commands::Cap {
             heavy_slots,
+            primary_slots,
+            backfill_slots,
             jobserver_tokens,
+            ttl,
+            reason,
+            actor,
             reset,
         } => {
             let config_runtime_dir = Config::load(cli.config.as_deref())
@@ -467,16 +572,198 @@ fn main() -> ExitCode {
                 cli.status_file,
                 cli.jobserver_fifo,
             );
-            match send_cap_update(&paths.socket_path, heavy_slots, jobserver_tokens, reset) {
-                Ok((slots, tokens)) => {
+            let res = if reset {
+                send_clear_override(&paths.socket_path, true, Vec::new(), actor, reason)
+            } else {
+                let ttl_ms = match ttl {
+                    Some(raw) => match humantime::parse_duration(&raw) {
+                        Ok(dur) if !dur.is_zero() => {
+                            Some(dur.as_millis().min(u64::MAX as u128) as u64)
+                        }
+                        Ok(_) => {
+                            eprintln!("floodgate cap error: --ttl must be greater than 0");
+                            return ExitCode::FAILURE;
+                        }
+                        Err(err) => {
+                            eprintln!("floodgate cap error: invalid --ttl '{raw}': {err}");
+                            return ExitCode::FAILURE;
+                        }
+                    },
+                    None => None,
+                };
+                send_override_update(
+                    &paths.socket_path,
+                    heavy_slots,
+                    primary_slots,
+                    backfill_slots,
+                    jobserver_tokens,
+                    Vec::new(),
+                    ttl_ms,
+                    actor,
+                    reason,
+                )
+            };
+            match res {
+                Ok(resp) => {
                     println!(
-                        "floodgate: updated caps (heavy_slots={slots}, jobserver_tokens={tokens})"
+                        "floodgate: updated caps (heavy_slots={}, primary_slots={}, backfill_slots={}, jobserver_tokens={})",
+                        resp.heavy_slot_limit,
+                        resp.primary_slot_limit,
+                        resp.backfill_slot_limit,
+                        resp.jobserver_token_target
                     );
                     ExitCode::SUCCESS
                 }
                 Err(err) => {
                     eprintln!("floodgate cap error: {err}");
                     ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::Pause {
+            class,
+            ttl,
+            reason,
+            actor,
+        } => {
+            if reason.trim().is_empty() {
+                eprintln!("floodgate pause error: --reason must not be empty");
+                return ExitCode::FAILURE;
+            }
+            let ttl_ms = match humantime::parse_duration(&ttl) {
+                Ok(dur) if !dur.is_zero() => dur.as_millis().min(u64::MAX as u128) as u64,
+                Ok(_) => {
+                    eprintln!("floodgate pause error: --ttl must be greater than 0");
+                    return ExitCode::FAILURE;
+                }
+                Err(err) => {
+                    eprintln!("floodgate pause error: invalid --ttl '{ttl}': {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let config_runtime_dir = Config::load(cli.config.as_deref())
+                .ok()
+                .and_then(|c| c.runtime_dir);
+            let paths = GatePaths::resolve_with_runtime_dir(
+                config_runtime_dir,
+                cli.socket,
+                cli.status_file,
+                cli.jobserver_fifo,
+            );
+            let target_class: PriorityClass = class.into();
+            match send_override_update(
+                &paths.socket_path,
+                None,
+                None,
+                None,
+                None,
+                vec![target_class],
+                Some(ttl_ms),
+                actor,
+                reason,
+            ) {
+                Ok(_) => {
+                    println!("floodgate: paused class {target_class} (ttl={ttl})");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("floodgate pause error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::Resume {
+            class,
+            reason,
+            actor,
+        } => {
+            let config_runtime_dir = Config::load(cli.config.as_deref())
+                .ok()
+                .and_then(|c| c.runtime_dir);
+            let paths = GatePaths::resolve_with_runtime_dir(
+                config_runtime_dir,
+                cli.socket,
+                cli.status_file,
+                cli.jobserver_fifo,
+            );
+            let target_class: PriorityClass = class.into();
+            match send_clear_override(&paths.socket_path, false, vec![target_class], actor, reason)
+            {
+                Ok(_) => {
+                    println!("floodgate: resumed class {target_class}");
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("floodgate resume error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::Queue { action } => {
+            let config_runtime_dir = Config::load(cli.config.as_deref())
+                .ok()
+                .and_then(|c| c.runtime_dir);
+            let paths = GatePaths::resolve_with_runtime_dir(
+                config_runtime_dir,
+                cli.socket,
+                cli.status_file,
+                cli.jobserver_fifo,
+            );
+            match action {
+                QueueCommands::Reprioritize {
+                    request_id,
+                    class,
+                    allow_backfill,
+                    reason,
+                    actor,
+                } => {
+                    if reason.trim().is_empty() {
+                        eprintln!("floodgate queue reprioritize error: --reason must not be empty");
+                        return ExitCode::FAILURE;
+                    }
+                    if class.is_none() && allow_backfill.is_none() {
+                        eprintln!(
+                            "floodgate queue reprioritize error: must pass --class and/or --allow-backfill"
+                        );
+                        return ExitCode::FAILURE;
+                    }
+                    match send_reprioritize(
+                        &paths.socket_path,
+                        request_id,
+                        class.map(Into::into),
+                        allow_backfill,
+                        actor,
+                        reason,
+                    ) {
+                        Ok(detail) => {
+                            println!("floodgate: reprioritized ({detail})");
+                            ExitCode::SUCCESS
+                        }
+                        Err(err) => {
+                            eprintln!("floodgate queue reprioritize error: {err}");
+                            ExitCode::FAILURE
+                        }
+                    }
+                }
+                QueueCommands::Cancel {
+                    request_id,
+                    reason,
+                    actor,
+                } => {
+                    if reason.trim().is_empty() {
+                        eprintln!("floodgate queue cancel error: --reason must not be empty");
+                        return ExitCode::FAILURE;
+                    }
+                    match send_cancel_queued(&paths.socket_path, request_id, actor, reason) {
+                        Ok(detail) => {
+                            println!("floodgate: {detail}");
+                            ExitCode::SUCCESS
+                        }
+                        Err(err) => {
+                            eprintln!("floodgate queue cancel error: {err}");
+                            ExitCode::FAILURE
+                        }
+                    }
                 }
             }
         }
@@ -797,5 +1084,104 @@ mod tests {
             }
             other => panic!("expected Subscribe command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cli_parses_leased_cap_pause_resume_and_queue_controls() {
+        let cap = Cli::try_parse_from([
+            "floodgate",
+            "cap",
+            "--heavy-slots",
+            "1",
+            "--primary-slots",
+            "1",
+            "--backfill-slots",
+            "0",
+            "--ttl",
+            "10m",
+            "--reason",
+            "contain burst",
+        ])
+        .expect("cap with ttl should parse");
+        assert!(matches!(
+            cap.command,
+            Commands::Cap {
+                heavy_slots: Some(1),
+                primary_slots: Some(1),
+                backfill_slots: Some(0),
+                ttl: Some(_),
+                ..
+            }
+        ));
+
+        let pause = Cli::try_parse_from([
+            "floodgate",
+            "pause",
+            "batch",
+            "--ttl",
+            "5m",
+            "--reason",
+            "direnv backlog",
+        ])
+        .expect("pause should parse");
+        assert!(matches!(
+            pause.command,
+            Commands::Pause {
+                class: CliRunClass::Batch,
+                ..
+            }
+        ));
+
+        // pause without mandatory --reason is rejected by clap.
+        assert!(Cli::try_parse_from(["floodgate", "pause", "batch", "--ttl", "5m"]).is_err());
+
+        let resume = Cli::try_parse_from(["floodgate", "resume", "batch"]).unwrap();
+        assert!(matches!(
+            resume.command,
+            Commands::Resume {
+                class: CliRunClass::Batch,
+                ..
+            }
+        ));
+
+        let reprio = Cli::try_parse_from([
+            "floodgate",
+            "queue",
+            "reprioritize",
+            "42",
+            "--class",
+            "interactive",
+            "--allow-backfill=false",
+            "--reason",
+            "unblock PR check",
+        ])
+        .expect("queue reprioritize should parse");
+        assert!(matches!(
+            reprio.command,
+            Commands::Queue {
+                action: QueueCommands::Reprioritize {
+                    request_id: 42,
+                    class: Some(CliRunClass::Interactive),
+                    allow_backfill: Some(false),
+                    ..
+                }
+            }
+        ));
+
+        let cancel = Cli::try_parse_from([
+            "floodgate",
+            "queue",
+            "cancel",
+            "99",
+            "--reason",
+            "duplicate direnv build",
+        ])
+        .expect("queue cancel should parse");
+        assert!(matches!(
+            cancel.command,
+            Commands::Queue {
+                action: QueueCommands::Cancel { request_id: 99, .. }
+            }
+        ));
     }
 }

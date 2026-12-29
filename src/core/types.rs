@@ -962,6 +962,22 @@ impl Default for EventsPolicyConfig {
     }
 }
 
+/// Runtime policy for supervisor override lease bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupervisorPolicyConfig {
+    pub default_override_ttl_ms: u64,
+    pub max_override_ttl_ms: u64,
+}
+
+impl Default for SupervisorPolicyConfig {
+    fn default() -> Self {
+        Self {
+            default_override_ttl_ms: 15 * 60 * 1_000,
+            max_override_ttl_ms: 60 * 60 * 1_000,
+        }
+    }
+}
+
 /// Policy configuration for the EWMA hysteresis controller and resource budgeter.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PolicyConfig {
@@ -978,6 +994,8 @@ pub struct PolicyConfig {
     pub health: HealthPolicyConfig,
     #[serde(default)]
     pub events: EventsPolicyConfig,
+    #[serde(default)]
+    pub supervisor: SupervisorPolicyConfig,
 }
 
 impl Default for PolicyConfig {
@@ -994,6 +1012,7 @@ impl Default for PolicyConfig {
             backfill: BackfillPolicyConfig::default(),
             health: HealthPolicyConfig::default(),
             events: EventsPolicyConfig::default(),
+            supervisor: SupervisorPolicyConfig::default(),
         }
     }
 }

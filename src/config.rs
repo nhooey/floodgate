@@ -3,7 +3,8 @@ use crate::core::{
     EventsPolicyConfig, HealthPolicyConfig, HysteresisConfig, HysteresisDurations,
     LegacyStaticConfig, LegacyStaticThresholds, MemoryPolicyConfig, PolicyConfig, PressureState,
     PriorityClass, PriorityPolicyConfig, QosTier, SamplingConfig, StarvationConfig,
-    StateBudgetPolicy, SwapHeadroomBands, SwapinBands, SwapoutBands, ThermalPolicyConfig,
+    StateBudgetPolicy, SupervisorPolicyConfig, SwapHeadroomBands, SwapinBands, SwapoutBands,
+    ThermalPolicyConfig,
 };
 use cli_plugin_config::{LoadSpec, Loaded, NamedYaml};
 use serde::{Deserialize, Serialize};
@@ -939,6 +940,41 @@ impl Default for EventsSection {
     }
 }
 
+fn default_override_ttl() -> Duration {
+    Duration::from_secs(15 * 60)
+}
+
+fn default_max_override_ttl() -> Duration {
+    Duration::from_secs(60 * 60)
+}
+
+/// Configuration for supervisor override lease TTL defaults and maximum bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SupervisorSection {
+    #[serde(
+        with = "humantime_serde",
+        default = "default_override_ttl",
+        alias = "default-override-ttl"
+    )]
+    pub default_override_ttl: Duration,
+    #[serde(
+        with = "humantime_serde",
+        default = "default_max_override_ttl",
+        alias = "max-override-ttl"
+    )]
+    pub max_override_ttl: Duration,
+}
+
+impl Default for SupervisorSection {
+    fn default() -> Self {
+        Self {
+            default_override_ttl: default_override_ttl(),
+            max_override_ttl: default_max_override_ttl(),
+        }
+    }
+}
+
 /// Top-level YAML configuration for `floodgate`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -967,6 +1003,8 @@ pub struct Config {
     pub health: HealthSection,
     #[serde(default)]
     pub events: EventsSection,
+    #[serde(default)]
+    pub supervisor: SupervisorSection,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shims: BTreeMap<String, ShimToolConfig>,
 }
@@ -988,6 +1026,7 @@ impl Default for Config {
             priority: PrioritySection::default(),
             health: HealthSection::default(),
             events: EventsSection::default(),
+            supervisor: SupervisorSection::default(),
             shims: BTreeMap::new(),
         }
     }
@@ -1151,6 +1190,7 @@ impl Config {
         validate_backfill(self.backfill)?;
         validate_health(&self.health)?;
         validate_events(&self.events)?;
+        validate_supervisor(&self.supervisor)?;
 
         if self.starvation.states.contains(&PressureState::Critical) {
             return Err(ConfigError::Validation(
@@ -1281,8 +1321,32 @@ impl Config {
                     as u64,
                 queue_depth_threshold: self.events.queue_depth_threshold,
             },
+            supervisor: SupervisorPolicyConfig {
+                default_override_ttl_ms: self.supervisor.default_override_ttl.as_millis() as u64,
+                max_override_ttl_ms: self.supervisor.max_override_ttl.as_millis() as u64,
+            },
         }
     }
+}
+
+fn validate_supervisor(supervisor: &SupervisorSection) -> Result<(), ConfigError> {
+    if supervisor.max_override_ttl < Duration::from_secs(1) {
+        return Err(ConfigError::Validation(
+            "supervisor.max_override_ttl must be at least 1s".to_string(),
+        ));
+    }
+    if supervisor.default_override_ttl < Duration::from_secs(1) {
+        return Err(ConfigError::Validation(
+            "supervisor.default_override_ttl must be at least 1s".to_string(),
+        ));
+    }
+    if supervisor.default_override_ttl > supervisor.max_override_ttl {
+        return Err(ConfigError::Validation(
+            "supervisor.default_override_ttl must not exceed supervisor.max_override_ttl"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_events(events: &EventsSection) -> Result<(), ConfigError> {

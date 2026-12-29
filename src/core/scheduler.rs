@@ -1,4 +1,4 @@
-use super::budget::{AdmissionBlockReason, CapOverride, ResourceBudget};
+use super::budget::{AdmissionBlockReason, PolicyOverrideSet, ResourceBudget};
 use super::idle_gate::{IdleAdmissionRequest, IdleDenialReason, evaluate_idle_admission};
 use super::types::{
     DEFAULT_OPAQUE_WORKER_TOOLS, HealthPolicyConfig, HolderHealth, HolderStallState, JobProvenance,
@@ -158,6 +158,10 @@ pub enum GateEvent {
         holders: Vec<HolderSummary>,
         estimated_wait_ms: Option<u64>,
     },
+    CancelQueued {
+        id: u64,
+        reason: String,
+    },
 }
 
 /// Compute the typed reason why a specific queued waiter cannot start under `budget`.
@@ -290,7 +294,7 @@ const MAX_DURATION_SAMPLES: usize = 16;
 pub struct GateState {
     pub active_holders: Vec<Holder>,
     pub queue: Vec<QueuedRequest>,
-    pub cap_override: CapOverride,
+    pub overrides: PolicyOverrideSet,
     pub active_idle_holder: Option<Holder>,
     pub recent_durations_ms: Vec<u64>,
 }
@@ -376,6 +380,9 @@ impl GateState {
         }
         let median = self.median_slot_duration_ms()?;
         let target = self.queue.get(queue_index)?;
+        if budget.paused_classes.contains(&target.priority_class) {
+            return None;
+        }
 
         let remaining_floor = (median / 4).max(1);
         let mut primary_finish: Vec<u64> = self
@@ -708,6 +715,7 @@ impl GateState {
                 || prev.backfill_slot_limit != budget.backfill_slot_limit
                 || prev.admission_block_reason != budget.admission_block_reason
                 || prev.backfill_block_reason != budget.backfill_block_reason
+                || prev.paused_classes != budget.paused_classes
         });
 
         let queue_affecting_event = events
@@ -737,11 +745,71 @@ impl GateState {
         next
     }
 
-    /// Pure transition: update dynamic cap overrides and re-evaluate admission.
-    pub fn with_cap_override(&self, cap_override: CapOverride) -> Self {
+    /// Pure transition: replace active TTL-leased supervisor overrides.
+    pub fn with_overrides(&self, overrides: PolicyOverrideSet) -> Self {
         let mut next = self.clone();
-        next.cap_override = cap_override;
+        next.overrides = overrides;
         next
+    }
+
+    /// Pure transition: update a queued waiter's priority class and/or backfill eligibility,
+    /// immediately re-sorting the queue and retrying admission.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reprioritize(
+        &self,
+        request_id: u64,
+        priority_class: Option<PriorityClass>,
+        allow_backfill: Option<bool>,
+        budget: &ResourceBudget,
+        now_ms: u64,
+        priority: &PriorityPolicyConfig,
+        opaque_worker_tools: &[String],
+    ) -> Result<(Self, Vec<GateEvent>, QueuedRequest), String> {
+        let mut next = self.clone();
+        let Some(req) = next.queue.iter_mut().find(|q| q.id == request_id) else {
+            return Err(format!("queued request #{request_id} not found"));
+        };
+        if let Some(class) = priority_class {
+            req.priority_class = class;
+        }
+        if let Some(bf) = allow_backfill {
+            req.allow_backfill = bf;
+        }
+        let updated = req.clone();
+        let (admitted_state, mut events) =
+            next.drain_admissible(budget, now_ms, priority, opaque_worker_tools);
+        if !admitted_state.queue.is_empty() {
+            events.extend(admitted_state.queued_notifications(budget, now_ms));
+        }
+        Ok((admitted_state, events, updated))
+    }
+
+    /// Pure transition: cancel a queued waiter with a reason, emitting [`GateEvent::CancelQueued`]
+    /// so the client receives `ServerMessage::Denied` and exits without executing.
+    pub fn cancel_queued(
+        &self,
+        request_id: u64,
+        reason: String,
+        budget: &ResourceBudget,
+        now_ms: u64,
+        priority: &PriorityPolicyConfig,
+        opaque_worker_tools: &[String],
+    ) -> Result<(Self, Vec<GateEvent>, QueuedRequest), String> {
+        let mut next = self.clone();
+        let Some(idx) = next.queue.iter().position(|q| q.id == request_id) else {
+            return Err(format!("queued request #{request_id} not found"));
+        };
+        let removed = next.queue.remove(idx);
+        let (admitted_state, mut events) =
+            next.drain_admissible(budget, now_ms, priority, opaque_worker_tools);
+        events.push(GateEvent::CancelQueued {
+            id: request_id,
+            reason,
+        });
+        if !admitted_state.queue.is_empty() {
+            events.extend(admitted_state.queued_notifications(budget, now_ms));
+        }
+        Ok((admitted_state, events, removed))
     }
 
     /// Pure transition: record the spawned child PID for an active holder.
@@ -824,12 +892,18 @@ impl GateState {
             }
         }
 
-        // 3. Admit queued jobs into available primary slots in strict priority order.
+        // 3. Admit non-paused queued jobs into available primary slots in strict priority order.
         while active_primary < budget.primary_slot_limit
             && self.active_holders.len() < budget.heavy_slot_limit
-            && !self.queue.is_empty()
         {
-            let req = self.queue.remove(0);
+            let Some(idx) = self
+                .queue
+                .iter()
+                .position(|req| !budget.paused_classes.contains(&req.priority_class))
+            else {
+                break;
+            };
+            let req = self.queue.remove(idx);
             let acquired_at_ms = now_ms.max(req.enqueued_at_ms);
             let visibility =
                 classify_worker_visibility(req.provenance.tool.as_deref(), opaque_worker_tools);
@@ -869,11 +943,13 @@ impl GateState {
             });
         }
 
-        // 4. Admit eligible (`allow_backfill == true`) queued jobs into available backfill slots.
+        // 4. Admit eligible (`allow_backfill == true`) non-paused queued jobs into backfill slots.
         while active_backfill < budget.backfill_slot_limit
             && self.active_holders.len() < budget.heavy_slot_limit
         {
-            let Some(idx) = self.queue.iter().position(|req| req.allow_backfill) else {
+            let Some(idx) = self.queue.iter().position(|req| {
+                req.allow_backfill && !budget.paused_classes.contains(&req.priority_class)
+            }) else {
                 break;
             };
             let req = self.queue.remove(idx);
@@ -919,12 +995,13 @@ impl GateState {
         // 5. Stamp per-waiter QueueBlockReason and refresh same-repo contention counts.
         let active_total = self.active_holders.len();
         for req in &mut self.queue {
+            let class_paused = budget.paused_classes.contains(&req.priority_class);
             req.blocked_by = Some(compute_queue_block_reason(
                 req,
                 budget,
                 active_primary,
                 active_total,
-                false,
+                class_paused,
             ));
         }
         let queue_snapshot = self.queue.clone();
@@ -953,17 +1030,25 @@ impl GateState {
         self.queue
             .iter()
             .enumerate()
-            .map(|(idx, req)| GateEvent::NotifyQueued {
-                id: req.id,
-                position: idx + 1,
-                queue_len,
-                priority_class: req.priority_class,
-                active_slots: self.active_holders.len(),
-                slot_limit: budget.heavy_slot_limit,
-                reason: reason.clone(),
-                blocked_by: req.blocked_by.unwrap_or(QueueBlockReason::SlotsFull),
-                holders: holders.clone(),
-                estimated_wait_ms: self.estimate_wait_ms(idx, budget, now_ms),
+            .map(|(idx, req)| {
+                let blocked_by = req.blocked_by.unwrap_or(QueueBlockReason::SlotsFull);
+                let per_req_reason = if blocked_by == QueueBlockReason::ClassPaused {
+                    format!("class {} paused by supervisor", req.priority_class)
+                } else {
+                    reason.clone()
+                };
+                GateEvent::NotifyQueued {
+                    id: req.id,
+                    position: idx + 1,
+                    queue_len,
+                    priority_class: req.priority_class,
+                    active_slots: self.active_holders.len(),
+                    slot_limit: budget.heavy_slot_limit,
+                    reason: per_req_reason,
+                    blocked_by,
+                    holders: holders.clone(),
+                    estimated_wait_ms: self.estimate_wait_ms(idx, budget, now_ms),
+                }
             })
             .collect()
     }
@@ -1023,13 +1108,26 @@ mod tests {
         };
 
         let nom_ctrl = ControllerState::new(&nominal_telemetry(1_000), &topo, &cfg);
-        let nom_budget = compute_budget(&topo, &nom_ctrl, &cfg, &CapOverride::default(), 0, None);
+        let nom_budget = compute_budget(
+            &topo,
+            &nom_ctrl,
+            &cfg,
+            &PolicyOverrideSet::default(),
+            0,
+            None,
+        );
 
         let mut press_tel = nominal_telemetry(2_000);
         press_tel.thermal_state = ThermalState::Serious;
         let press_ctrl = ControllerState::new(&press_tel, &topo, &cfg);
-        let press_budget =
-            compute_budget(&topo, &press_ctrl, &cfg, &CapOverride::default(), 0, None);
+        let press_budget = compute_budget(
+            &topo,
+            &press_ctrl,
+            &cfg,
+            &PolicyOverrideSet::default(),
+            0,
+            None,
+        );
 
         let state = GateState::new();
         let req = |id: u64| QueuedRequest {
@@ -1132,6 +1230,7 @@ mod tests {
             backfill_qos: QosTier::Default,
             admission_block_reason: None,
             backfill_block_reason: None,
+            paused_classes: std::collections::BTreeSet::new(),
         };
         let idle_snap = IdleTelemetrySnapshot {
             human_idle: HumanIdleReading::Idle {
@@ -1220,6 +1319,7 @@ mod tests {
             backfill_qos: QosTier::Default,
             admission_block_reason: None,
             backfill_block_reason: None,
+            paused_classes: std::collections::BTreeSet::new(),
         };
         let policy = PriorityPolicyConfig {
             aging_enabled: false,
@@ -1334,6 +1434,7 @@ mod tests {
             backfill_qos: QosTier::Default,
             admission_block_reason: None,
             backfill_block_reason: None,
+            paused_classes: std::collections::BTreeSet::new(),
         };
         let policy = PriorityPolicyConfig {
             aging_enabled: true,
@@ -1420,7 +1521,7 @@ mod tests {
             ctrl.backfill_eligible(&cfg),
             Err(BackfillBlockReason::HighCpuUtilization { .. })
         ));
-        let b = compute_budget(&topo, &ctrl, &cfg, &CapOverride::default(), 0, None);
+        let b = compute_budget(&topo, &ctrl, &cfg, &PolicyOverrideSet::default(), 0, None);
         assert_eq!(b.primary_slot_limit, 1);
         assert_eq!(b.backfill_slot_limit, 0);
 
@@ -1451,7 +1552,7 @@ mod tests {
         snap.timestamp_ms = 10_000;
         let ctrl = step(&ctrl, &snap, &topo, &cfg);
         assert_eq!(ctrl.backfill_eligible(&cfg), Ok(()));
-        let b = compute_budget(&topo, &ctrl, &cfg, &CapOverride::default(), 0, None);
+        let b = compute_budget(&topo, &ctrl, &cfg, &PolicyOverrideSet::default(), 0, None);
         assert_eq!(b.primary_slot_limit, 1);
         assert_eq!(b.backfill_slot_limit, 1);
         assert_eq!(b.primary_fifo_tokens, 9); // 12 - 2 - 1 = 9
@@ -1461,7 +1562,14 @@ mod tests {
         // Opting into Background backfill QoS restricts backfill to E-cores (4 - 1 = 3 tokens).
         let mut bg_cfg = cfg.clone();
         bg_cfg.backfill.qos = QosTier::Background;
-        let b_bg = compute_budget(&topo, &ctrl, &bg_cfg, &CapOverride::default(), 0, None);
+        let b_bg = compute_budget(
+            &topo,
+            &ctrl,
+            &bg_cfg,
+            &PolicyOverrideSet::default(),
+            0,
+            None,
+        );
         assert_eq!(b_bg.backfill_qos, QosTier::Background);
         assert_eq!(b_bg.backfill_fifo_tokens, 3);
 
@@ -1473,7 +1581,14 @@ mod tests {
             ctrl_low_mem.backfill_eligible(&cfg),
             Err(BackfillBlockReason::LowAvailableMemory { .. })
         ));
-        let b_low = compute_budget(&topo, &ctrl_low_mem, &cfg, &CapOverride::default(), 0, None);
+        let b_low = compute_budget(
+            &topo,
+            &ctrl_low_mem,
+            &cfg,
+            &PolicyOverrideSet::default(),
+            0,
+            None,
+        );
         assert_eq!(b_low.backfill_slot_limit, 0);
     }
 
@@ -1492,7 +1607,7 @@ mod tests {
         let mut snap = nominal_telemetry(1_000);
         snap.cpu_utilization = Some(0.30);
         let ctrl = ControllerState::new(&snap, &topo, &cfg);
-        let budget = compute_budget(&topo, &ctrl, &cfg, &CapOverride::default(), 0, None);
+        let budget = compute_budget(&topo, &ctrl, &cfg, &PolicyOverrideSet::default(), 0, None);
         assert_eq!(budget.primary_slot_limit, 1);
         assert_eq!(budget.backfill_slot_limit, 1);
         assert_eq!(budget.primary_fifo_tokens, 9);
@@ -1555,8 +1670,14 @@ mod tests {
         serious.timestamp_ms = 1_500;
         serious.thermal_state = ThermalState::Serious;
         let ctrl_press = step(&ctrl, &serious, &topo, &cfg);
-        let budget_press =
-            compute_budget(&topo, &ctrl_press, &cfg, &CapOverride::default(), 2, None);
+        let budget_press = compute_budget(
+            &topo,
+            &ctrl_press,
+            &cfg,
+            &PolicyOverrideSet::default(),
+            2,
+            None,
+        );
         assert_eq!(budget_press.backfill_qos, QosTier::Background);
         let (state, ev_throttled) = state.on_budget_update(Some(&budget), &budget_press);
         assert!(ev_throttled.iter().any(|e| matches!(
@@ -1604,7 +1725,14 @@ mod tests {
         snap.timestamp_ms = 2_000;
         snap.thermal_state = ThermalState::Fair; // Elevated
         let ctrl_elev = step(&ctrl, &snap, &topo, &cfg);
-        let budget_elev = compute_budget(&topo, &ctrl_elev, &cfg, &CapOverride::default(), 1, None);
+        let budget_elev = compute_budget(
+            &topo,
+            &ctrl_elev,
+            &cfg,
+            &PolicyOverrideSet::default(),
+            1,
+            None,
+        );
         assert_eq!(budget_elev.backfill_slot_limit, 0);
         assert_eq!(budget_elev.backfill_fifo_tokens, 1);
     }
@@ -1622,6 +1750,7 @@ mod tests {
             backfill_qos: QosTier::Default,
             admission_block_reason: None,
             backfill_block_reason: None,
+            paused_classes: std::collections::BTreeSet::new(),
         };
         let policy = PriorityPolicyConfig {
             aging_enabled: true,
@@ -1729,6 +1858,7 @@ mod tests {
             backfill_qos: QosTier::Default,
             admission_block_reason: None,
             backfill_block_reason: None,
+            paused_classes: std::collections::BTreeSet::new(),
         };
         let policy = PriorityPolicyConfig::default();
         let mut state = GateState::new();
@@ -1925,6 +2055,7 @@ mod tests {
             backfill_qos: QosTier::Background,
             admission_block_reason: None,
             backfill_block_reason: None,
+            paused_classes: std::collections::BTreeSet::new(),
         };
         let state = GateState::new();
         let (state, _) = state.enqueue(
@@ -2088,6 +2219,7 @@ mod tests {
             backfill_qos: QosTier::Background,
             admission_block_reason: None,
             backfill_block_reason: None,
+            paused_classes: std::collections::BTreeSet::new(),
         };
         let state = GateState::new();
         let (state, _) = state.enqueue(
@@ -2140,5 +2272,163 @@ mod tests {
             state.active_holders[0].health.stall_state,
             HolderStallState::Opaque
         );
+    }
+
+    #[test]
+    fn paused_batch_class_stamps_class_paused_while_admitting_interactive_and_normal() {
+        let mut paused = std::collections::BTreeSet::new();
+        paused.insert(PriorityClass::Batch);
+        let budget = ResourceBudget {
+            heavy_slot_limit: 2,
+            primary_slot_limit: 2,
+            backfill_slot_limit: 0,
+            jobserver_token_target: 8,
+            primary_fifo_tokens: 7,
+            backfill_fifo_tokens: 1,
+            recommended_qos: QosTier::Default,
+            backfill_qos: QosTier::Default,
+            admission_block_reason: None,
+            backfill_block_reason: None,
+            paused_classes: paused,
+        };
+
+        let (state, batch_evs) = GateState::new().enqueue(
+            QueuedRequest {
+                id: 1,
+                pid: 100,
+                command: "nix build .#direnv".to_string(),
+                enqueued_at_ms: 1_000,
+                priority_class: PriorityClass::Batch,
+                ..QueuedRequest::default()
+            },
+            &budget,
+        );
+        assert_eq!(state.active_holders.len(), 0);
+        assert_eq!(state.queue.len(), 1);
+        assert_eq!(
+            state.queue[0].blocked_by,
+            Some(QueueBlockReason::ClassPaused)
+        );
+        assert!(matches!(
+            batch_evs.as_slice(),
+            [GateEvent::NotifyQueued {
+                blocked_by: QueueBlockReason::ClassPaused,
+                ..
+            }]
+        ));
+
+        let (state, norm_evs) = state.enqueue(
+            QueuedRequest {
+                id: 2,
+                pid: 101,
+                command: "cargo test".to_string(),
+                enqueued_at_ms: 1_100,
+                priority_class: PriorityClass::Normal,
+                ..QueuedRequest::default()
+            },
+            &budget,
+        );
+        assert_eq!(state.active_holders.len(), 1);
+        assert!(matches!(norm_evs[0], GateEvent::Grant { id: 2, .. }));
+
+        let (state, int_evs) = state.enqueue(
+            QueuedRequest {
+                id: 3,
+                pid: 102,
+                command: "cargo check".to_string(),
+                enqueued_at_ms: 1_200,
+                priority_class: PriorityClass::Interactive,
+                ..QueuedRequest::default()
+            },
+            &budget,
+        );
+        assert_eq!(state.active_holders.len(), 2);
+        assert!(matches!(int_evs[0], GateEvent::Grant { id: 3, .. }));
+        assert_eq!(state.queue.len(), 1);
+        assert_eq!(state.queue[0].id, 1);
+    }
+
+    #[test]
+    fn reprioritize_and_cancel_queued_mutate_queue_purely() {
+        let budget = ResourceBudget {
+            heavy_slot_limit: 1,
+            primary_slot_limit: 1,
+            backfill_slot_limit: 0,
+            jobserver_token_target: 8,
+            primary_fifo_tokens: 7,
+            backfill_fifo_tokens: 1,
+            recommended_qos: QosTier::Default,
+            backfill_qos: QosTier::Default,
+            admission_block_reason: None,
+            backfill_block_reason: None,
+            paused_classes: std::collections::BTreeSet::new(),
+        };
+        let (state, _) = GateState::new().enqueue(
+            QueuedRequest {
+                id: 1,
+                pid: 100,
+                command: "holder".to_string(),
+                enqueued_at_ms: 1_000,
+                ..QueuedRequest::default()
+            },
+            &budget,
+        );
+        let (state, _) = state.enqueue(
+            QueuedRequest {
+                id: 2,
+                pid: 101,
+                command: "normal-a".to_string(),
+                enqueued_at_ms: 1_100,
+                priority_class: PriorityClass::Normal,
+                ..QueuedRequest::default()
+            },
+            &budget,
+        );
+        let (state, _) = state.enqueue(
+            QueuedRequest {
+                id: 3,
+                pid: 102,
+                command: "batch-b".to_string(),
+                enqueued_at_ms: 1_200,
+                priority_class: PriorityClass::Batch,
+                ..QueuedRequest::default()
+            },
+            &budget,
+        );
+        assert_eq!(state.queue[0].id, 2);
+        assert_eq!(state.queue[1].id, 3);
+
+        // Reprioritize #3 to Interactive -> moves ahead of #2.
+        let (state, _, updated) = state
+            .reprioritize(
+                3,
+                Some(PriorityClass::Interactive),
+                None,
+                &budget,
+                1_300,
+                &PriorityPolicyConfig::default(),
+                &[],
+            )
+            .expect("reprioritize should succeed");
+        assert_eq!(updated.priority_class, PriorityClass::Interactive);
+        assert_eq!(state.queue[0].id, 3);
+
+        // Cancel #2 -> removed and emits CancelQueued.
+        let (state, cancel_evs, removed) = state
+            .cancel_queued(
+                2,
+                "duplicate".to_string(),
+                &budget,
+                1_400,
+                &PriorityPolicyConfig::default(),
+                &[],
+            )
+            .expect("cancel should succeed");
+        assert_eq!(removed.id, 2);
+        assert_eq!(state.queue.len(), 1);
+        assert!(cancel_evs.iter().any(|e| matches!(
+            e,
+            GateEvent::CancelQueued { id: 2, reason } if reason == "duplicate"
+        )));
     }
 }

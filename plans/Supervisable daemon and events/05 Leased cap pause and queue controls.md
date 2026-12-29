@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - event-log-and-cel-query-subscriptions
 touches:

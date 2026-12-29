@@ -7,4 +7,5 @@ mod fifo;
 mod idle;
 mod priority;
 mod shims;
+mod supervisor;
 mod support;

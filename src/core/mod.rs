@@ -8,7 +8,10 @@ pub mod query;
 pub mod scheduler;
 pub mod types;
 
-pub use budget::{AdmissionBlockReason, CapOverride, ResourceBudget, compute_budget};
+pub use budget::{
+    AdmissionBlockReason, ExpiredOverride, OverrideLease, OverridePatch, PolicyOverrideSet,
+    ResourceBudget, compute_budget, validate_override_safety,
+};
 pub use events::{
     DEFAULT_EVENT_RING_CAPACITY, EVENT_SCHEMA_VERSION, EventEpisodeTracker, EventRingBuffer,
     GateDomainEvent, GateEventPayload, ReplaySlice,
@@ -34,9 +37,9 @@ pub use types::{
     JobProvenance, LegacyStaticConfig, LegacyStaticThresholds, MemoryPolicyConfig, MemoryPressure,
     PolicyConfig, PressureState, PriorityClass, PriorityPolicyConfig, ProcessTreeMetrics, QosTier,
     QueueBlockReason, SamplingConfig, SlotRole, StarvationConfig, StateBudgetPolicy,
-    SwapHeadroomBands, SwapinBands, SwapoutBands, TelemetrySnapshot, ThermalPolicyConfig,
-    ThermalState, WorkerVisibility, classify_worker_visibility, compute_cpu_utilization,
-    resolve_repo_root_with,
+    SupervisorPolicyConfig, SwapHeadroomBands, SwapinBands, SwapoutBands, TelemetrySnapshot,
+    ThermalPolicyConfig, ThermalState, WorkerVisibility, classify_worker_visibility,
+    compute_cpu_utilization, resolve_repo_root_with,
 };
 
 #[cfg(test)]
