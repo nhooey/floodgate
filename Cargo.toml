@@ -8,6 +8,7 @@ license = "MIT"
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
 cli-plugin-config = { git = "https://github.com/nhooey/cli-plugins.git", rev = "b8ffa636dbb56dbc5310b3fee96032c690c52a1d" }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 humantime = "2"
 humantime-serde = "1"
 libc = "0.2"
@@ -16,6 +17,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
 signal-hook = "0.3"
+tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "time", "signal", "macros"] }
+tokio-util = { version = "0.7", features = ["codec"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch2 = "0.3"
@@ -26,3 +29,4 @@ sysctl = "0.6"
 
 [dev-dependencies]
 tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }

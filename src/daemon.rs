@@ -15,16 +15,46 @@ use crate::protocol::{
     ServerMessage, StatusSnapshot,
 };
 use crate::telemetry::{TelemetrySource, now_ms};
+use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant as StdInstant};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::signal::unix::{SignalKind, signal as unix_signal};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::task::JoinSet;
+use tokio::time::{Instant as TokioInstant, MissedTickBehavior};
+use tokio_util::codec::{Framed, LinesCodec, LinesCodecError};
+use tokio_util::sync::CancellationToken;
+
+/// Maximum permitted wire request line length in bytes (`64 KiB`).
+pub const MAX_FRAME_LEN: usize = 65_536;
+
+const CMD_CHANNEL_CAPACITY: usize = 256;
+const CLIENT_OUTBOX_CAPACITY: usize = 64;
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(100);
+
+#[derive(Debug)]
+struct ClientOutbox {
+    queued_tx: mpsc::Sender<ServerMessage>,
+    decision_tx: Option<oneshot::Sender<ServerMessage>>,
+}
+
+impl ClientOutbox {
+    fn send_queued(&self, msg: ServerMessage) {
+        let _ = self.queued_tx.try_send(msg);
+    }
+
+    fn send_decision(&mut self, msg: ServerMessage) {
+        if let Some(tx) = self.decision_tx.take() {
+            let _ = tx.send(msg);
+        }
+    }
+}
 
 #[derive(Debug)]
 enum DaemonCommand {
@@ -37,7 +67,7 @@ enum DaemonCommand {
         allow_backfill: bool,
         ancestor_pids: Vec<u32>,
         provenance: JobProvenance,
-        reply: Sender<ServerMessage>,
+        outbox: ClientOutbox,
     },
     ReportChildPid {
         client_id: u64,
@@ -49,7 +79,7 @@ enum DaemonCommand {
         command: String,
         idle_req: IdleAdmissionRequest,
         provenance: JobProvenance,
-        reply: Sender<ServerMessage>,
+        reply: oneshot::Sender<ServerMessage>,
     },
     Release {
         client_id: u64,
@@ -58,26 +88,41 @@ enum DaemonCommand {
         heavy_slots: Option<usize>,
         jobserver_tokens: Option<usize>,
         reset: bool,
-        reply: Sender<ServerMessage>,
+        reply: oneshot::Sender<ServerMessage>,
     },
-    TelemetryTick,
-    Shutdown,
 }
 
 type StatusSignal = Arc<(Mutex<u64>, Condvar)>;
 
-struct DaemonChannels {
-    shutdown: Arc<AtomicBool>,
-    tx: Sender<DaemonCommand>,
-    rx: Receiver<DaemonCommand>,
-    ready: Option<mpsc::SyncSender<io::Result<()>>>,
+/// Options for running the async daemon directly inside a Tokio runtime (used by foreground
+/// runners, background handles, and `#[tokio::test(start_paused = true)]` tests).
+pub struct AsyncDaemonOptions {
+    pub shutdown: CancellationToken,
+    pub pressure_notify: Arc<Notify>,
+    pub ready: Option<oneshot::Sender<io::Result<()>>>,
+    pub install_signals: bool,
     status_signal: Option<StatusSignal>,
+}
+
+impl AsyncDaemonOptions {
+    pub fn for_test(
+        shutdown: CancellationToken,
+        pressure_notify: Arc<Notify>,
+        ready: oneshot::Sender<io::Result<()>>,
+    ) -> Self {
+        Self {
+            shutdown,
+            pressure_notify,
+            ready: Some(ready),
+            install_signals: false,
+            status_signal: None,
+        }
+    }
 }
 
 /// Handle returned when running the daemon in background (used by integration tests).
 pub struct DaemonHandle {
-    shutdown: Arc<AtomicBool>,
-    tx: Sender<DaemonCommand>,
+    shutdown: CancellationToken,
     status_signal: StatusSignal,
     join: Option<thread::JoinHandle<io::Result<()>>>,
 }
@@ -101,8 +146,7 @@ impl DaemonHandle {
     }
 
     pub fn stop(mut self) -> io::Result<()> {
-        self.shutdown.store(true, Ordering::SeqCst);
-        let _ = self.tx.send(DaemonCommand::Shutdown);
+        self.shutdown.cancel();
         if let Some(handle) = self.join.take() {
             handle
                 .join()
@@ -114,8 +158,7 @@ impl DaemonHandle {
 
 impl Drop for DaemonHandle {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        let _ = self.tx.send(DaemonCommand::Shutdown);
+        self.shutdown.cancel();
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
         }
@@ -129,7 +172,8 @@ pub struct DaemonConfig {
     pub leak_grace: Duration,
 }
 
-/// Start the daemon on a background thread and return a handle once the socket is bound.
+/// Start the daemon on a dedicated single-threaded Tokio runtime thread and return a handle
+/// once the socket is bound.
 pub fn spawn_daemon(
     config: DaemonConfig,
     telemetry: Arc<dyn TelemetrySource>,
@@ -176,30 +220,46 @@ pub fn spawn_daemon_with_samplers(
     process_tree: Arc<dyn ProcessTreeController>,
     process_tree_sampler: Arc<dyn ProcessTreeSampler>,
 ) -> io::Result<DaemonHandle> {
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::channel();
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<io::Result<()>>(1);
+    let shutdown = CancellationToken::new();
+    let pressure_notify = Arc::new(Notify::new());
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
     let status_signal: StatusSignal = Arc::new((Mutex::new(0), Condvar::new()));
 
-    let channels = DaemonChannels {
-        shutdown: shutdown.clone(),
-        tx: tx.clone(),
-        rx,
-        ready: Some(ready_tx),
-        status_signal: Some(status_signal.clone()),
-    };
+    let thread_shutdown = shutdown.clone();
+    let thread_status_signal = status_signal.clone();
 
     let join = thread::Builder::new()
         .name("floodgate-daemon".to_string())
         .spawn(move || {
-            run_daemon_inner(
-                config,
-                telemetry,
-                idle_telemetry,
-                process_tree,
-                process_tree_sampler,
-                channels,
-            )
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_io()
+                .enable_time()
+                .build()?;
+            rt.block_on(async move {
+                let (async_ready_tx, async_ready_rx) = oneshot::channel();
+                let bridge = tokio::spawn(async move {
+                    if let Ok(res) = async_ready_rx.await {
+                        let _ = ready_tx.send(res);
+                    }
+                });
+                let result = run_daemon_async(
+                    config,
+                    telemetry,
+                    idle_telemetry,
+                    process_tree,
+                    process_tree_sampler,
+                    AsyncDaemonOptions {
+                        shutdown: thread_shutdown,
+                        pressure_notify,
+                        ready: Some(async_ready_tx),
+                        install_signals: false,
+                        status_signal: Some(thread_status_signal),
+                    },
+                )
+                .await;
+                let _ = bridge.await;
+                result
+            })
         })?;
 
     ready_rx
@@ -208,7 +268,6 @@ pub fn spawn_daemon_with_samplers(
 
     Ok(DaemonHandle {
         shutdown,
-        tx,
         status_signal,
         join: Some(join),
     })
@@ -222,8 +281,9 @@ pub fn run_daemon_foreground(
     run_daemon_foreground_with_factory(config, |_| telemetry)
 }
 
-/// Run the daemon in the foreground, creating the command channel before constructing
-/// telemetry so GCD memory-pressure callbacks can trigger immediate `TelemetryTick` evaluations.
+/// Run the daemon in the foreground on a single-threaded Tokio runtime, creating the `Notify`
+/// handle before constructing telemetry so macOS GCD memory-pressure callbacks wake the daemon
+/// immediately without waiting for the periodic ticker.
 pub fn run_daemon_foreground_with_factory<F>(
     config: DaemonConfig,
     make_telemetry: F,
@@ -231,32 +291,34 @@ pub fn run_daemon_foreground_with_factory<F>(
 where
     F: FnOnce(Box<dyn Fn() + Send + Sync>) -> Arc<dyn TelemetrySource>,
 {
-    let shutdown = Arc::new(AtomicBool::new(false));
-    signal_hook::flag::register(signal_hook::consts::SIGINT, shutdown.clone())?;
-    signal_hook::flag::register(signal_hook::consts::SIGTERM, shutdown.clone())?;
-
-    let (tx, rx) = mpsc::channel();
-    let notify_tx = tx.clone();
+    let shutdown = CancellationToken::new();
+    let pressure_notify = Arc::new(Notify::new());
+    let gcd_notify = pressure_notify.clone();
     let telemetry = make_telemetry(Box::new(move || {
-        let _ = notify_tx.send(DaemonCommand::TelemetryTick);
+        gcd_notify.notify_one();
     }));
     let idle_telemetry: Arc<dyn IdleTelemetry> = Arc::new(NativeIdleTelemetry::new());
     let process_tree: Arc<dyn ProcessTreeController> = Arc::new(NativeProcessTreeController);
     let process_tree_sampler: Arc<dyn ProcessTreeSampler> = Arc::new(NativeProcessTreeSampler);
-    run_daemon_inner(
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()?;
+    rt.block_on(run_daemon_async(
         config,
         telemetry,
         idle_telemetry,
         process_tree,
         process_tree_sampler,
-        DaemonChannels {
+        AsyncDaemonOptions {
             shutdown,
-            tx,
-            rx,
+            pressure_notify,
             ready: None,
+            install_signals: true,
             status_signal: None,
         },
-    )
+    ))
 }
 
 fn publish_status(
@@ -273,155 +335,135 @@ fn publish_status(
     }
 }
 
-fn run_daemon_inner(
+struct DaemonActor {
     config: DaemonConfig,
     telemetry: Arc<dyn TelemetrySource>,
     idle_telemetry: Arc<dyn IdleTelemetry>,
     process_tree: Arc<dyn ProcessTreeController>,
     process_tree_sampler: Arc<dyn ProcessTreeSampler>,
-    channels: DaemonChannels,
-) -> io::Result<()> {
-    let DaemonChannels {
-        shutdown,
-        tx,
-        rx,
-        ready,
-        status_signal,
-    } = channels;
-    if let Some(parent) = config.paths.socket_path.parent() {
-        ensure_runtime_dir(parent)?;
-    }
-    if let Some(parent) = config.paths.status_file.parent() {
-        ensure_runtime_dir(parent)?;
-    }
-    if config.paths.socket_path.exists() {
-        let _ = fs::remove_file(&config.paths.socket_path);
+    status_signal: Option<StatusSignal>,
+    topology: crate::core::HardwareTopology,
+    last_sample: TelemetrySnapshot,
+    last_idle_sample: IdleTelemetrySnapshot,
+    controller: ControllerState,
+    state: GateState,
+    budget: ResourceBudget,
+    jobserver: FifoJobserver,
+    started_at_ms: u64,
+    daemon_pid: u32,
+    clients: HashMap<u64, ClientOutbox>,
+    slot_fifos: HashMap<u64, FifoJobserver>,
+    health_sample_interval: Duration,
+    last_health_sample_at: Option<TokioInstant>,
+}
+
+impl DaemonActor {
+    fn publish(&self) {
+        let snapshot = build_status_snapshot(
+            self.daemon_pid,
+            self.started_at_ms,
+            &self.config.paths,
+            &self.state,
+            &self.controller,
+            &self.config.policy,
+            &self.budget,
+            &self.jobserver,
+            self.last_sample,
+            self.last_idle_sample,
+            self.topology,
+        );
+        publish_status(
+            &self.config.paths.status_file,
+            &snapshot,
+            self.status_signal.as_ref(),
+        );
     }
 
-    let listener = match UnixListener::bind(&config.paths.socket_path) {
-        Ok(l) => l,
-        Err(e) => {
-            if let Some(r) = ready {
-                let _ = r.send(Err(io::Error::new(e.kind(), e.to_string())));
-            }
-            return Err(e);
-        }
-    };
-    listener.set_nonblocking(true)?;
-
-    let topology = telemetry.topology();
-    let mut last_sample = telemetry.sample();
-    let mut last_idle_sample = idle_telemetry.sample_idle();
-    let mut controller = ControllerState::new(&last_sample, &topology, &config.policy);
-    let mut state = GateState::new();
-    let mut budget = compute_budget(
-        &topology,
-        &controller,
-        &config.policy,
-        &state.cap_override,
-        state.active_holders.len(),
-        state.queue_head_wait_ms(last_sample.timestamp_ms),
-    );
-
-    let mut jobserver = match FifoJobserver::create(
-        config.paths.jobserver_fifo.clone(),
-        budget.jobserver_token_target,
+    fn apply_post_transition(
+        &mut self,
+        pending_events: Vec<GateEvent>,
+        direct_reply: Option<(oneshot::Sender<ServerMessage>, ServerMessage)>,
     ) {
-        Ok(js) => js.with_leak_grace(config.leak_grace),
-        Err(e) => {
-            let _ = fs::remove_file(&config.paths.socket_path);
-            if let Some(r) = ready {
-                let _ = r.send(Err(io::Error::new(e.kind(), e.to_string())));
+        let mut granted_fifos: HashMap<u64, String> = HashMap::new();
+        for event in &pending_events {
+            match event {
+                GateEvent::Grant {
+                    id,
+                    role,
+                    qos,
+                    fifo_tokens,
+                    ..
+                } => {
+                    let fifo_path = self.config.paths.slot_fifo_path(*id);
+                    if let Ok(fifo) = FifoJobserver::create(fifo_path.clone(), *fifo_tokens) {
+                        let fifo_str = fifo_path.to_string_lossy().into_owned();
+                        self.slot_fifos
+                            .insert(*id, fifo.with_leak_grace(self.config.leak_grace));
+                        self.state = self.state.set_holder_fifo_path(*id, fifo_str.clone());
+                        granted_fifos.insert(*id, fifo_str);
+                    }
+                    if *role == SlotRole::Backfill && *qos == QosTier::Background {
+                        if let Some(holder) = self.state.active_holders.iter().find(|h| h.id == *id)
+                        {
+                            let _ = self.process_tree.apply_background_qos(holder.pid);
+                        }
+                    }
+                }
+                GateEvent::Promote {
+                    id,
+                    pid,
+                    child_pid,
+                    qos,
+                    fifo_tokens,
+                } => {
+                    if let Some(fifo) = self.slot_fifos.get_mut(id) {
+                        let _ = fifo.resize(*fifo_tokens);
+                    }
+                    if *qos != QosTier::Background {
+                        let _ = self.process_tree.clear_background_qos(*pid);
+                        if let Some(cpid) = child_pid {
+                            let _ = self.process_tree.clear_background_qos(*cpid);
+                        }
+                    }
+                }
+                GateEvent::SetBackgroundQos {
+                    pid,
+                    child_pid,
+                    background,
+                    ..
+                } => {
+                    if *background {
+                        let _ = self.process_tree.apply_background_qos(*pid);
+                        if let Some(cpid) = child_pid {
+                            let _ = self.process_tree.apply_background_qos(*cpid);
+                        }
+                    } else {
+                        let _ = self.process_tree.clear_background_qos(*pid);
+                        if let Some(cpid) = child_pid {
+                            let _ = self.process_tree.clear_background_qos(*cpid);
+                        }
+                    }
+                }
+                GateEvent::NotifyQueued { .. } => {}
             }
-            return Err(e);
         }
-    };
 
-    let started_at_ms = now_ms();
-    let daemon_pid = std::process::id();
+        // Write status.json before dispatching client replies so callers observe consistent state.
+        self.publish();
 
-    let snapshot = build_status_snapshot(
-        daemon_pid,
-        started_at_ms,
-        &config.paths,
-        &state,
-        &controller,
-        &config.policy,
-        &budget,
-        &jobserver,
-        last_sample,
-        last_idle_sample,
-        topology,
-    );
-    publish_status(&config.paths.status_file, &snapshot, status_signal.as_ref());
-
-    if let Some(r) = ready {
-        let _ = r.send(Ok(()));
+        dispatch_events(
+            &mut self.clients,
+            pending_events,
+            &granted_fifos,
+            &self.last_sample,
+        );
+        if let Some((reply, msg)) = direct_reply {
+            let _ = reply.send(msg);
+        }
     }
 
-    // Accept loop thread.
-    let accept_shutdown = shutdown.clone();
-    let accept_tx = tx.clone();
-    let accept_thread = thread::Builder::new()
-        .name("floodgate-accept".to_string())
-        .spawn(move || {
-            let mut next_client_id: u64 = 1;
-            while !accept_shutdown.load(Ordering::SeqCst) {
-                match listener.accept() {
-                    Ok((stream, _)) => {
-                        if stream.set_nonblocking(false).is_err() {
-                            continue;
-                        }
-                        let client_id = next_client_id;
-                        next_client_id += 1;
-                        let conn_tx = accept_tx.clone();
-                        let _ = thread::Builder::new()
-                            .name(format!("rg-client-{client_id}"))
-                            .spawn(move || handle_client_connection(client_id, stream, conn_tx));
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(20));
-                    }
-                    Err(_) => {
-                        thread::sleep(Duration::from_millis(50));
-                    }
-                }
-            }
-        })?;
-
-    // Periodic telemetry ticker thread.
-    let tick_shutdown = shutdown.clone();
-    let tick_tx = tx.clone();
-    let tick_interval = config.tick_interval;
-    let tick_thread = thread::Builder::new()
-        .name("floodgate-ticker".to_string())
-        .spawn(move || {
-            while !tick_shutdown.load(Ordering::SeqCst) {
-                thread::sleep(tick_interval);
-                if tick_shutdown.load(Ordering::SeqCst) {
-                    break;
-                }
-                if tick_tx.send(DaemonCommand::TelemetryTick).is_err() {
-                    break;
-                }
-            }
-        })?;
-
-    let mut clients: HashMap<u64, Sender<ServerMessage>> = HashMap::new();
-    let mut slot_fifos: HashMap<u64, FifoJobserver> = HashMap::new();
-    let health_sample_interval =
-        Duration::from_millis(config.policy.health.sample_interval_ms.max(100));
-    let mut last_health_sample_at: Option<Instant> = None;
-
-    while !shutdown.load(Ordering::SeqCst) {
-        let cmd = match rx.recv_timeout(Duration::from_millis(100)) {
-            Ok(cmd) => cmd,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-        };
-
+    fn handle_command(&mut self, cmd: DaemonCommand) {
         let (pending_events, direct_reply) = match cmd {
-            DaemonCommand::Shutdown => break,
             DaemonCommand::Acquire {
                 client_id,
                 pid,
@@ -431,61 +473,60 @@ fn run_daemon_inner(
                 allow_backfill,
                 ancestor_pids,
                 provenance,
-                reply,
+                mut outbox,
             } => {
-                if let Some(ancestor) = state.find_ancestor_holder(&ancestor_pids) {
+                if let Some(ancestor) = self.state.find_ancestor_holder(&ancestor_pids) {
                     let msg = ServerMessage::Reentrant {
                         ancestor_slot_id: ancestor.id,
                         ancestor_pid: ancestor.pid,
                     };
-                    (Vec::new(), Some((reply, msg)))
-                } else {
-                    clients.insert(client_id, reply);
-                    let enqueued_at_ms = last_sample.timestamp_ms;
-                    let resolved_epoch =
-                        task_epoch_ms.filter(|&ms| ms > 0).unwrap_or(enqueued_at_ms);
-                    let req = QueuedRequest {
-                        id: client_id,
-                        pid,
-                        command,
-                        enqueued_at_ms,
-                        priority_class,
-                        task_epoch_ms: resolved_epoch,
-                        allow_backfill,
-                        provenance,
-                        blocked_by: None,
-                    };
-                    let new_budget = compute_budget(
-                        &topology,
-                        &controller,
-                        &config.policy,
-                        &state.cap_override,
-                        state.active_holders.len(),
-                        state.queue_head_wait_ms(enqueued_at_ms),
-                    );
-                    let (next_state, events) = state.enqueue_with_policy(
-                        req,
-                        &new_budget,
-                        enqueued_at_ms,
-                        &config.policy.priority,
-                        &config.policy.health.opaque_worker_tools,
-                    );
-                    state = next_state;
-                    budget = new_budget;
-                    (events, None)
+                    outbox.send_decision(msg);
+                    return;
                 }
+                self.clients.insert(client_id, outbox);
+                let enqueued_at_ms = self.last_sample.timestamp_ms;
+                let resolved_epoch = task_epoch_ms.filter(|&ms| ms > 0).unwrap_or(enqueued_at_ms);
+                let req = QueuedRequest {
+                    id: client_id,
+                    pid,
+                    command,
+                    enqueued_at_ms,
+                    priority_class,
+                    task_epoch_ms: resolved_epoch,
+                    allow_backfill,
+                    provenance,
+                    blocked_by: None,
+                };
+                let new_budget = compute_budget(
+                    &self.topology,
+                    &self.controller,
+                    &self.config.policy,
+                    &self.state.cap_override,
+                    self.state.active_holders.len(),
+                    self.state.queue_head_wait_ms(enqueued_at_ms),
+                );
+                let (next_state, events) = self.state.enqueue_with_policy(
+                    req,
+                    &new_budget,
+                    enqueued_at_ms,
+                    &self.config.policy.priority,
+                    &self.config.policy.health.opaque_worker_tools,
+                );
+                self.state = next_state;
+                self.budget = new_budget;
+                (events, None)
             }
             DaemonCommand::ReportChildPid {
                 client_id,
                 child_pid,
             } => {
-                state = state.set_holder_child_pid(client_id, child_pid);
-                if state.active_holders.iter().any(|h| {
+                self.state = self.state.set_holder_child_pid(client_id, child_pid);
+                if self.state.active_holders.iter().any(|h| {
                     h.id == client_id
                         && h.role == SlotRole::Backfill
                         && h.qos == QosTier::Background
                 }) {
-                    let _ = process_tree.apply_background_qos(child_pid);
+                    let _ = self.process_tree.apply_background_qos(child_pid);
                 }
                 (Vec::new(), None)
             }
@@ -497,7 +538,7 @@ fn run_daemon_inner(
                 provenance,
                 reply,
             } => {
-                last_idle_sample = idle_telemetry.sample_idle();
+                self.last_idle_sample = self.idle_telemetry.sample_idle();
                 let ts_ms = now_ms();
                 let req = QueuedRequest {
                     id: client_id,
@@ -511,22 +552,22 @@ fn run_daemon_inner(
                     blocked_by: None,
                 };
                 let new_budget = compute_budget(
-                    &topology,
-                    &controller,
-                    &config.policy,
-                    &state.cap_override,
-                    state.active_holders.len(),
-                    state.queue_head_wait_ms(last_sample.timestamp_ms),
+                    &self.topology,
+                    &self.controller,
+                    &self.config.policy,
+                    &self.state.cap_override,
+                    self.state.active_holders.len(),
+                    self.state.queue_head_wait_ms(self.last_sample.timestamp_ms),
                 );
-                let (next_state, outcome) = state.try_acquire_idle(
+                let (next_state, outcome) = self.state.try_acquire_idle(
                     req,
-                    controller.state,
+                    self.controller.state,
                     &new_budget,
-                    &last_idle_sample,
+                    &self.last_idle_sample,
                     &idle_req,
                 );
-                state = next_state;
-                budget = new_budget;
+                self.state = next_state;
+                self.budget = new_budget;
                 let msg = match outcome {
                     Ok(GateEvent::Grant {
                         id,
@@ -557,31 +598,32 @@ fn run_daemon_inner(
                 (Vec::new(), Some((reply, msg)))
             }
             DaemonCommand::Release { client_id } => {
-                clients.remove(&client_id);
-                slot_fifos.remove(&client_id);
-                let active_after = state
+                self.clients.remove(&client_id);
+                self.slot_fifos.remove(&client_id);
+                let active_after = self
+                    .state
                     .active_holders
                     .iter()
                     .filter(|h| h.id != client_id)
                     .count();
-                let ts_ms = last_sample.timestamp_ms;
+                let ts_ms = self.last_sample.timestamp_ms;
                 let new_budget = compute_budget(
-                    &topology,
-                    &controller,
-                    &config.policy,
-                    &state.cap_override,
+                    &self.topology,
+                    &self.controller,
+                    &self.config.policy,
+                    &self.state.cap_override,
                     active_after,
-                    state.queue_head_wait_ms(ts_ms),
+                    self.state.queue_head_wait_ms(ts_ms),
                 );
-                let (next_state, events) = state.release_with_policy(
+                let (next_state, events) = self.state.release_with_policy(
                     client_id,
                     &new_budget,
                     ts_ms,
-                    &config.policy.priority,
-                    &config.policy.health.opaque_worker_tools,
+                    &self.config.policy.priority,
+                    &self.config.policy.health.opaque_worker_tools,
                 );
-                state = next_state;
-                budget = new_budget;
+                self.state = next_state;
+                self.budget = new_budget;
                 (events, None)
             }
             DaemonCommand::SetCap {
@@ -594,17 +636,18 @@ fn run_daemon_inner(
                     CapOverride::default()
                 } else {
                     CapOverride {
-                        heavy_slots: heavy_slots.or(state.cap_override.heavy_slots),
-                        jobserver_tokens: jobserver_tokens.or(state.cap_override.jobserver_tokens),
+                        heavy_slots: heavy_slots.or(self.state.cap_override.heavy_slots),
+                        jobserver_tokens: jobserver_tokens
+                            .or(self.state.cap_override.jobserver_tokens),
                     }
                 };
-                let prev_budget = budget.clone();
-                let updated_state = state.with_cap_override(next_override);
-                let ts_ms = last_sample.timestamp_ms;
+                let prev_budget = self.budget.clone();
+                let updated_state = self.state.with_cap_override(next_override);
+                let ts_ms = self.last_sample.timestamp_ms;
                 let new_budget = compute_budget(
-                    &topology,
-                    &controller,
-                    &config.policy,
+                    &self.topology,
+                    &self.controller,
+                    &self.config.policy,
                     &updated_state.cap_override,
                     updated_state.active_holders.len(),
                     updated_state.queue_head_wait_ms(ts_ms),
@@ -613,189 +656,313 @@ fn run_daemon_inner(
                     Some(&prev_budget),
                     &new_budget,
                     ts_ms,
-                    &config.policy.priority,
-                    &config.policy.health.opaque_worker_tools,
+                    &self.config.policy.priority,
+                    &self.config.policy.health.opaque_worker_tools,
                 );
-                state = next_state;
-                budget = new_budget;
-                let _ = jobserver.resize(budget.jobserver_token_target);
-                resize_active_slot_fifos(&mut slot_fifos, &state, &budget);
+                self.state = next_state;
+                self.budget = new_budget;
+                let _ = self.jobserver.resize(self.budget.jobserver_token_target);
+                resize_active_slot_fifos(&mut self.slot_fifos, &self.state, &self.budget);
                 let msg = ServerMessage::CapUpdated {
-                    heavy_slot_limit: budget.heavy_slot_limit,
-                    jobserver_token_target: budget.jobserver_token_target,
+                    heavy_slot_limit: self.budget.heavy_slot_limit,
+                    jobserver_token_target: self.budget.jobserver_token_target,
                 };
                 (events, Some((reply, msg)))
             }
-            DaemonCommand::TelemetryTick => {
-                let sample = telemetry.sample();
-                last_idle_sample = idle_telemetry.sample_idle();
-                let prev_pressure_state = controller.state;
-                controller = step(&controller, &sample, &topology, &config.policy);
-                if controller.state != prev_pressure_state {
-                    let reasons = controller.reasons(&config.policy);
-                    eprintln!(
-                        "floodgate: state {} -> {} (raw={}, kernel_level={}, swap_in={:.1} MiB/s, swap_out={:.1} MiB/s, reasons=[{}])",
-                        prev_pressure_state,
-                        controller.state,
-                        controller.signal_levels.raw_max(),
-                        sample.raw_pressure_level,
-                        controller.ewma.swapin_mib_per_s,
-                        controller.ewma.swapout_mib_per_s,
-                        reasons.join("; "),
-                    );
-                }
-                last_sample = sample;
-
-                let prev_budget = budget.clone();
-                let new_budget = compute_budget(
-                    &topology,
-                    &controller,
-                    &config.policy,
-                    &state.cap_override,
-                    state.active_holders.len(),
-                    state.queue_head_wait_ms(last_sample.timestamp_ms),
-                );
-                let (next_state, events) = state.on_budget_update_with_policy(
-                    Some(&prev_budget),
-                    &new_budget,
-                    last_sample.timestamp_ms,
-                    &config.policy.priority,
-                    &config.policy.health.opaque_worker_tools,
-                );
-                state = next_state;
-                budget = new_budget;
-                let _ = jobserver.resize(budget.jobserver_token_target);
-                resize_active_slot_fifos(&mut slot_fifos, &state, &budget);
-                for holder in &state.active_holders {
-                    if holder.role == SlotRole::Backfill && holder.qos == QosTier::Background {
-                        let root = holder.child_pid.unwrap_or(holder.pid);
-                        let _ = process_tree.apply_background_qos(root);
-                    }
-                }
-                if !state.active_holders.is_empty() {
-                    let now_inst = Instant::now();
-                    let due = last_health_sample_at
-                        .is_none_or(|prev| now_inst.duration_since(prev) >= health_sample_interval);
-                    if due {
-                        last_health_sample_at = Some(now_inst);
-                        let sample_ts = now_ms();
-                        let holder_roots: Vec<(u64, u32)> = state
-                            .active_holders
-                            .iter()
-                            .map(|h| (h.id, h.child_pid.unwrap_or(h.pid)))
-                            .collect();
-                        for (holder_id, root_pid) in holder_roots {
-                            if let Some(metrics) =
-                                process_tree_sampler.sample_tree(root_pid, sample_ts)
-                            {
-                                state = state.update_holder_health(
-                                    holder_id,
-                                    metrics,
-                                    &config.policy.health,
-                                );
-                            }
-                        }
-                    }
-                } else {
-                    last_health_sample_at = None;
-                }
-                let active_builds = telemetry.count_active_build_processes();
-                let _ = jobserver.check_and_recover_leaks(active_builds, Instant::now());
-                (events, None)
-            }
         };
 
-        // Materialize per-slot FIFOs and apply/clear PRIO_DARWIN_BG before writing status.json
-        // and notifying clients so callers see ready FIFOs and consistent snapshots.
-        let mut granted_fifos: HashMap<u64, String> = HashMap::new();
-        for event in &pending_events {
-            match event {
-                GateEvent::Grant {
-                    id,
-                    role,
-                    qos,
-                    fifo_tokens,
-                    ..
-                } => {
-                    let fifo_path = config.paths.slot_fifo_path(*id);
-                    if let Ok(fifo) = FifoJobserver::create(fifo_path.clone(), *fifo_tokens) {
-                        let fifo_str = fifo_path.to_string_lossy().into_owned();
-                        slot_fifos.insert(*id, fifo.with_leak_grace(config.leak_grace));
-                        state = state.set_holder_fifo_path(*id, fifo_str.clone());
-                        granted_fifos.insert(*id, fifo_str);
-                    }
-                    if *role == SlotRole::Backfill && *qos == QosTier::Background {
-                        if let Some(holder) = state.active_holders.iter().find(|h| h.id == *id) {
-                            let _ = process_tree.apply_background_qos(holder.pid);
-                        }
-                    }
-                }
-                GateEvent::Promote {
-                    id,
-                    pid,
-                    child_pid,
-                    qos,
-                    fifo_tokens,
-                } => {
-                    if let Some(fifo) = slot_fifos.get_mut(id) {
-                        let _ = fifo.resize(*fifo_tokens);
-                    }
-                    if *qos != QosTier::Background {
-                        let _ = process_tree.clear_background_qos(*pid);
-                        if let Some(cpid) = child_pid {
-                            let _ = process_tree.clear_background_qos(*cpid);
-                        }
-                    }
-                }
-                GateEvent::SetBackgroundQos {
-                    pid,
-                    child_pid,
-                    background,
-                    ..
-                } => {
-                    if *background {
-                        let _ = process_tree.apply_background_qos(*pid);
-                        if let Some(cpid) = child_pid {
-                            let _ = process_tree.apply_background_qos(*cpid);
-                        }
-                    } else {
-                        let _ = process_tree.clear_background_qos(*pid);
-                        if let Some(cpid) = child_pid {
-                            let _ = process_tree.clear_background_qos(*cpid);
-                        }
-                    }
-                }
-                GateEvent::NotifyQueued { .. } => {}
+        self.apply_post_transition(pending_events, direct_reply);
+    }
+
+    fn handle_telemetry_tick(&mut self) {
+        let sample = self.telemetry.sample();
+        self.last_idle_sample = self.idle_telemetry.sample_idle();
+        let prev_pressure_state = self.controller.state;
+        self.controller = step(
+            &self.controller,
+            &sample,
+            &self.topology,
+            &self.config.policy,
+        );
+        if self.controller.state != prev_pressure_state {
+            let reasons = self.controller.reasons(&self.config.policy);
+            eprintln!(
+                "floodgate: state {} -> {} (raw={}, kernel_level={}, swap_in={:.1} MiB/s, swap_out={:.1} MiB/s, reasons=[{}])",
+                prev_pressure_state,
+                self.controller.state,
+                self.controller.signal_levels.raw_max(),
+                sample.raw_pressure_level,
+                self.controller.ewma.swapin_mib_per_s,
+                self.controller.ewma.swapout_mib_per_s,
+                reasons.join("; "),
+            );
+        }
+        self.last_sample = sample;
+
+        let prev_budget = self.budget.clone();
+        let new_budget = compute_budget(
+            &self.topology,
+            &self.controller,
+            &self.config.policy,
+            &self.state.cap_override,
+            self.state.active_holders.len(),
+            self.state.queue_head_wait_ms(self.last_sample.timestamp_ms),
+        );
+        let (next_state, events) = self.state.on_budget_update_with_policy(
+            Some(&prev_budget),
+            &new_budget,
+            self.last_sample.timestamp_ms,
+            &self.config.policy.priority,
+            &self.config.policy.health.opaque_worker_tools,
+        );
+        self.state = next_state;
+        self.budget = new_budget;
+        let _ = self.jobserver.resize(self.budget.jobserver_token_target);
+        resize_active_slot_fifos(&mut self.slot_fifos, &self.state, &self.budget);
+
+        for holder in &self.state.active_holders {
+            if holder.role == SlotRole::Backfill && holder.qos == QosTier::Background {
+                let root = holder.child_pid.unwrap_or(holder.pid);
+                let _ = self.process_tree.apply_background_qos(root);
             }
         }
 
-        // Write status.json before dispatching client replies so callers observe a consistent snapshot.
-        let snapshot = build_status_snapshot(
-            daemon_pid,
-            started_at_ms,
-            &config.paths,
-            &state,
-            &controller,
-            &config.policy,
-            &budget,
-            &jobserver,
-            last_sample,
-            last_idle_sample,
-            topology,
-        );
-        publish_status(&config.paths.status_file, &snapshot, status_signal.as_ref());
+        if !self.state.active_holders.is_empty() {
+            let now_inst = TokioInstant::now();
+            let due = self
+                .last_health_sample_at
+                .is_none_or(|prev| now_inst.duration_since(prev) >= self.health_sample_interval);
+            if due {
+                self.last_health_sample_at = Some(now_inst);
+                let sample_ts = now_ms();
+                let holder_roots: Vec<(u64, u32)> = self
+                    .state
+                    .active_holders
+                    .iter()
+                    .map(|h| (h.id, h.child_pid.unwrap_or(h.pid)))
+                    .collect();
+                for (holder_id, root_pid) in holder_roots {
+                    if let Some(metrics) =
+                        self.process_tree_sampler.sample_tree(root_pid, sample_ts)
+                    {
+                        self.state = self.state.update_holder_health(
+                            holder_id,
+                            metrics,
+                            &self.config.policy.health,
+                        );
+                    }
+                }
+            }
+        } else {
+            self.last_health_sample_at = None;
+        }
 
-        dispatch_events(&clients, pending_events, &granted_fifos, &last_sample);
-        if let Some((reply, msg)) = direct_reply {
-            let _ = reply.send(msg);
+        let active_builds = self.telemetry.count_active_build_processes();
+        let _ = self
+            .jobserver
+            .check_and_recover_leaks(active_builds, StdInstant::now());
+
+        self.apply_post_transition(events, None);
+    }
+}
+
+/// Run the single-threaded async daemon actor loop until `options.shutdown` is cancelled or
+/// `SIGINT`/`SIGTERM` is received (when `options.install_signals` is enabled).
+pub async fn run_daemon_async(
+    config: DaemonConfig,
+    telemetry: Arc<dyn TelemetrySource>,
+    idle_telemetry: Arc<dyn IdleTelemetry>,
+    process_tree: Arc<dyn ProcessTreeController>,
+    process_tree_sampler: Arc<dyn ProcessTreeSampler>,
+    options: AsyncDaemonOptions,
+) -> io::Result<()> {
+    let AsyncDaemonOptions {
+        shutdown,
+        pressure_notify,
+        mut ready,
+        install_signals,
+        status_signal,
+    } = options;
+
+    if let Some(parent) = config.paths.socket_path.parent() {
+        ensure_runtime_dir(parent)?;
+    }
+    if let Some(parent) = config.paths.status_file.parent() {
+        ensure_runtime_dir(parent)?;
+    }
+    if config.paths.socket_path.exists() {
+        cleanup_socket_file(&config.paths.socket_path);
+    }
+
+    let listener = match UnixListener::bind(&config.paths.socket_path) {
+        Ok(l) => l,
+        Err(e) => {
+            if let Some(r) = ready.take() {
+                let _ = r.send(Err(io::Error::new(e.kind(), e.to_string())));
+            }
+            return Err(e);
+        }
+    };
+
+    let topology = telemetry.topology();
+    let last_sample = telemetry.sample();
+    let last_idle_sample = idle_telemetry.sample_idle();
+    let controller = ControllerState::new(&last_sample, &topology, &config.policy);
+    let state = GateState::new();
+    let budget = compute_budget(
+        &topology,
+        &controller,
+        &config.policy,
+        &state.cap_override,
+        state.active_holders.len(),
+        state.queue_head_wait_ms(last_sample.timestamp_ms),
+    );
+
+    let jobserver = match FifoJobserver::create(
+        config.paths.jobserver_fifo.clone(),
+        budget.jobserver_token_target,
+    ) {
+        Ok(js) => js.with_leak_grace(config.leak_grace),
+        Err(e) => {
+            cleanup_socket_file(&config.paths.socket_path);
+            if let Some(r) = ready.take() {
+                let _ = r.send(Err(io::Error::new(e.kind(), e.to_string())));
+            }
+            return Err(e);
+        }
+    };
+
+    let tick_dur = config.tick_interval.max(Duration::from_millis(1));
+    let health_sample_interval =
+        Duration::from_millis(config.policy.health.sample_interval_ms.max(100));
+
+    let mut actor = DaemonActor {
+        config,
+        telemetry,
+        idle_telemetry,
+        process_tree,
+        process_tree_sampler,
+        status_signal,
+        topology,
+        last_sample,
+        last_idle_sample,
+        controller,
+        state,
+        budget,
+        jobserver,
+        started_at_ms: now_ms(),
+        daemon_pid: std::process::id(),
+        clients: HashMap::new(),
+        slot_fifos: HashMap::new(),
+        health_sample_interval,
+        last_health_sample_at: None,
+    };
+
+    actor.publish();
+    if let Some(r) = ready.take() {
+        let _ = r.send(Ok(()));
+    }
+
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<DaemonCommand>(CMD_CHANNEL_CAPACITY);
+    let mut connections: JoinSet<()> = JoinSet::new();
+    let mut next_client_id: u64 = 1;
+
+    let mut tick_interval = tokio::time::interval_at(TokioInstant::now() + tick_dur, tick_dur);
+    tick_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    let mut sigint = if install_signals {
+        Some(unix_signal(SignalKind::interrupt())?)
+    } else {
+        None
+    };
+    let mut sigterm = if install_signals {
+        Some(unix_signal(SignalKind::terminate())?)
+    } else {
+        None
+    };
+
+    // Every select! branch below is strictly cancellation-safe:
+    // - CancellationToken::cancelled, UnixListener::accept, mpsc::Receiver::recv,
+    //   Notify::notified, Interval::tick, Signal::recv, and JoinSet::join_next.
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => {
+                break;
+            }
+            _ = async {
+                if let Some(ref mut s) = sigint {
+                    s.recv().await
+                } else {
+                    std::future::pending::<Option<()>>().await
+                }
+            } => {
+                shutdown.cancel();
+                break;
+            }
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    s.recv().await
+                } else {
+                    std::future::pending::<Option<()>>().await
+                }
+            } => {
+                shutdown.cancel();
+                break;
+            }
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((stream, _)) => {
+                        let client_id = next_client_id;
+                        next_client_id = next_client_id.wrapping_add(1).max(1);
+                        let conn_tx = cmd_tx.clone();
+                        let conn_shutdown = shutdown.child_token();
+                        connections.spawn(handle_client_connection_async(
+                            client_id,
+                            stream,
+                            conn_tx,
+                            conn_shutdown,
+                        ));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
+            }
+            maybe_cmd = cmd_rx.recv() => {
+                let Some(cmd) = maybe_cmd else {
+                    break;
+                };
+                actor.handle_command(cmd);
+            }
+            () = pressure_notify.notified() => {
+                actor.handle_telemetry_tick();
+            }
+            _ = tick_interval.tick() => {
+                actor.handle_telemetry_tick();
+            }
+            Some(_) = connections.join_next(), if !connections.is_empty() => {}
         }
     }
 
-    shutdown.store(true, Ordering::SeqCst);
-    let _ = fs::remove_file(&config.paths.socket_path);
-    let _ = accept_thread.join();
-    let _ = tick_thread.join();
+    shutdown.cancel();
+    actor.clients.clear();
+    let _ = tokio::time::timeout(SHUTDOWN_DRAIN_TIMEOUT, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+    connections.abort_all();
+
+    // Explicitly clean up socket and all per-slot FIFOs before returning.
+    let socket_path = actor.config.paths.socket_path.clone();
+    actor.slot_fifos.clear();
+    drop(actor);
+    cleanup_socket_file(&socket_path);
     Ok(())
+}
+
+fn cleanup_socket_file(path: &Path) {
+    let _ = fs::remove_file(path);
 }
 
 fn resize_active_slot_fifos(
@@ -816,7 +983,7 @@ fn resize_active_slot_fifos(
 }
 
 fn dispatch_events(
-    clients: &HashMap<u64, Sender<ServerMessage>>,
+    clients: &mut HashMap<u64, ClientOutbox>,
     events: Vec<GateEvent>,
     granted_fifos: &HashMap<u64, String>,
     telemetry: &TelemetrySnapshot,
@@ -831,8 +998,8 @@ fn dispatch_events(
                 slot_limit,
                 fifo_tokens,
             } => {
-                if let Some(tx) = clients.get(&id) {
-                    let _ = tx.send(ServerMessage::Granted {
+                if let Some(outbox) = clients.get_mut(&id) {
+                    outbox.send_decision(ServerMessage::Granted {
                         slot_id: id,
                         role,
                         qos,
@@ -856,8 +1023,8 @@ fn dispatch_events(
                 holders,
                 estimated_wait_ms,
             } => {
-                if let Some(tx) = clients.get(&id) {
-                    let _ = tx.send(ServerMessage::Queued {
+                if let Some(outbox) = clients.get(&id) {
+                    outbox.send_queued(ServerMessage::Queued {
                         position,
                         queue_len,
                         priority_class,
@@ -876,46 +1043,74 @@ fn dispatch_events(
     }
 }
 
-fn handle_client_connection(client_id: u64, stream: UnixStream, tx: Sender<DaemonCommand>) {
-    let Ok(mut write_stream) = stream.try_clone() else {
-        return;
+async fn send_json_line_async(
+    framed: &mut Framed<UnixStream, LinesCodec>,
+    msg: &ServerMessage,
+) -> io::Result<()> {
+    let encoded =
+        serde_json::to_string(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    framed
+        .send(encoded)
+        .await
+        .map_err(|e| io::Error::other(e.to_string()))
+}
+
+async fn handle_client_connection_async(
+    client_id: u64,
+    stream: UnixStream,
+    tx: mpsc::Sender<DaemonCommand>,
+    shutdown: CancellationToken,
+) {
+    let mut framed = Framed::new(stream, LinesCodec::new_with_max_length(MAX_FRAME_LEN));
+
+    let first_line = tokio::select! {
+        () = shutdown.cancelled() => return,
+        frame = framed.next() => match frame {
+            Some(Ok(line)) => line,
+            Some(Err(LinesCodecError::MaxLineLengthExceeded)) => {
+                let _ = send_json_line_async(
+                    &mut framed,
+                    &ServerMessage::Error {
+                        message: format!("request line exceeds {MAX_FRAME_LEN} byte limit"),
+                    },
+                )
+                .await;
+                return;
+            }
+            Some(Err(_)) | None => return,
+        }
     };
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
 
-    match reader.read_line(&mut line) {
-        Ok(0) | Err(_) => return,
-        Ok(_) => {}
-    }
-
-    let request: ClientRequest = match serde_json::from_str(line.trim()) {
+    let request: ClientRequest = match serde_json::from_str(first_line.trim()) {
         Ok(req) => req,
         Err(err) => {
-            let _ = send_json_line(
-                &mut write_stream,
+            let _ = send_json_line_async(
+                &mut framed,
                 &ServerMessage::Error {
                     message: format!("invalid request: {err}"),
                 },
-            );
+            )
+            .await;
             return;
         }
     };
 
     match request {
         ClientRequest::Ping => {
-            let _ = send_json_line(
-                &mut write_stream,
+            let _ = send_json_line_async(
+                &mut framed,
                 &ServerMessage::Pong {
                     pid: std::process::id(),
                 },
-            );
+            )
+            .await;
         }
         ClientRequest::SetCap {
             heavy_slots,
             jobserver_tokens,
             reset,
         } => {
-            let (reply_tx, reply_rx) = mpsc::channel();
+            let (reply_tx, reply_rx) = oneshot::channel();
             if tx
                 .send(DaemonCommand::SetCap {
                     heavy_slots,
@@ -923,10 +1118,11 @@ fn handle_client_connection(client_id: u64, stream: UnixStream, tx: Sender<Daemo
                     reset,
                     reply: reply_tx,
                 })
+                .await
                 .is_ok()
             {
-                if let Ok(msg) = reply_rx.recv_timeout(Duration::from_secs(5)) {
-                    let _ = send_json_line(&mut write_stream, &msg);
+                if let Ok(Ok(msg)) = tokio::time::timeout(Duration::from_secs(5), reply_rx).await {
+                    let _ = send_json_line_async(&mut framed, &msg).await;
                 }
             }
         }
@@ -938,7 +1134,7 @@ fn handle_client_connection(client_id: u64, stream: UnixStream, tx: Sender<Daemo
             headless_is_idle,
             provenance,
         } => {
-            let (reply_tx, reply_rx) = mpsc::channel();
+            let (reply_tx, reply_rx) = oneshot::channel();
             if tx
                 .send(DaemonCommand::TryAcquireIdle {
                     client_id,
@@ -952,18 +1148,19 @@ fn handle_client_connection(client_id: u64, stream: UnixStream, tx: Sender<Daemo
                     provenance,
                     reply: reply_tx,
                 })
+                .await
                 .is_err()
             {
                 return;
             }
 
-            let Ok(msg) = reply_rx.recv_timeout(Duration::from_secs(5)) else {
+            let Ok(Ok(msg)) = tokio::time::timeout(Duration::from_secs(5), reply_rx).await else {
                 return;
             };
             let granted = matches!(msg, ServerMessage::Granted { .. });
-            if send_json_line(&mut write_stream, &msg).is_err() {
+            if send_json_line_async(&mut framed, &msg).await.is_err() {
                 if granted {
-                    let _ = tx.send(DaemonCommand::Release { client_id });
+                    let _ = tx.send(DaemonCommand::Release { client_id }).await;
                 }
                 return;
             }
@@ -972,24 +1169,27 @@ fn handle_client_connection(client_id: u64, stream: UnixStream, tx: Sender<Daemo
             }
 
             // Hold the single-flight idle lease until client EOF (clean exit or SIGKILL).
-            let mut drain_buf = [0u8; 64];
             loop {
-                match io::Read::read(&mut reader, &mut drain_buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => continue,
+                tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    frame = framed.next() => match frame {
+                        Some(Ok(_)) => continue,
+                        Some(Err(_)) | None => break,
+                    }
                 }
             }
 
-            let _ = tx.send(DaemonCommand::Release { client_id });
+            let _ = tx.send(DaemonCommand::Release { client_id }).await;
         }
         ClientRequest::ReportChildPid { .. } => {
-            let _ = send_json_line(
-                &mut write_stream,
+            let _ = send_json_line_async(
+                &mut framed,
                 &ServerMessage::Error {
                     message: "report_child_pid must follow acquire on the same connection"
                         .to_string(),
                 },
-            );
+            )
+            .await;
         }
         ClientRequest::Acquire {
             pid,
@@ -1000,7 +1200,8 @@ fn handle_client_connection(client_id: u64, stream: UnixStream, tx: Sender<Daemo
             ancestor_pids,
             provenance,
         } => {
-            let (reply_tx, reply_rx) = mpsc::channel();
+            let (queued_tx, mut queued_rx) = mpsc::channel(CLIENT_OUTBOX_CAPACITY);
+            let (decision_tx, decision_rx) = oneshot::channel();
             if tx
                 .send(DaemonCommand::Acquire {
                     client_id,
@@ -1011,54 +1212,91 @@ fn handle_client_connection(client_id: u64, stream: UnixStream, tx: Sender<Daemo
                     allow_backfill,
                     ancestor_pids,
                     provenance,
-                    reply: reply_tx,
+                    outbox: ClientOutbox {
+                        queued_tx,
+                        decision_tx: Some(decision_tx),
+                    },
                 })
+                .await
                 .is_err()
             {
                 return;
             }
 
-            // Spawn writer thread to forward Queued/Granted messages to the client socket.
-            let writer_handle = thread::spawn(move || {
-                while let Ok(msg) = reply_rx.recv() {
-                    if send_json_line(&mut write_stream, &msg).is_err() {
-                        break;
-                    }
-                }
-            });
-
-            // Read follow-up messages (e.g. ReportChildPid) until EOF (clean exit or SIGKILL).
-            // Kernel closes the peer fd immediately on SIGKILL, guaranteeing instant slot release.
-            let mut follow_up = String::new();
+            // Multiplex the lossless admission decision (`Granted` / `Reentrant` / `Denied`),
+            // bounded advisory `Queued` updates (stopped once admitted), and inbound follow-ups
+            // (`ReportChildPid`) until client EOF (clean exit or SIGKILL).
+            let mut decision_rx = Some(decision_rx);
+            let mut admitted = false;
             loop {
-                follow_up.clear();
-                match reader.read_line(&mut follow_up) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        if let Ok(ClientRequest::ReportChildPid { pid: child_pid }) =
-                            serde_json::from_str::<ClientRequest>(follow_up.trim())
-                        {
-                            let _ = tx.send(DaemonCommand::ReportChildPid {
-                                client_id,
-                                child_pid,
-                            });
+                tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    res = async {
+                        match decision_rx.as_mut() {
+                            Some(rx) => rx.await,
+                            None => std::future::pending().await,
                         }
+                    }, if decision_rx.is_some() => {
+                        decision_rx = None;
+                        match res {
+                            Ok(msg) => {
+                                let is_terminal_exit = matches!(
+                                    msg,
+                                    ServerMessage::Reentrant { .. } | ServerMessage::Denied { .. }
+                                );
+                                if send_json_line_async(&mut framed, &msg).await.is_err()
+                                    || is_terminal_exit
+                                {
+                                    break;
+                                }
+                                admitted = true;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    maybe_msg = queued_rx.recv(), if !admitted => match maybe_msg {
+                        Some(msg) => {
+                            if send_json_line_async(&mut framed, &msg).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => {
+                            if decision_rx.is_none() {
+                                break;
+                            }
+                        }
+                    },
+                    frame = framed.next() => match frame {
+                        Some(Ok(follow_up)) => {
+                            if let Ok(ClientRequest::ReportChildPid { pid: child_pid }) =
+                                serde_json::from_str::<ClientRequest>(follow_up.trim())
+                            {
+                                let _ = tx
+                                    .send(DaemonCommand::ReportChildPid {
+                                        client_id,
+                                        child_pid,
+                                    })
+                                    .await;
+                            }
+                        }
+                        Some(Err(LinesCodecError::MaxLineLengthExceeded)) => {
+                            let _ = send_json_line_async(
+                                &mut framed,
+                                &ServerMessage::Error {
+                                    message: format!("request line exceeds {MAX_FRAME_LEN} byte limit"),
+                                },
+                            )
+                            .await;
+                            break;
+                        }
+                        Some(Err(_)) | None => break,
                     }
                 }
             }
 
-            let _ = tx.send(DaemonCommand::Release { client_id });
-            let _ = writer_handle.join();
+            let _ = tx.send(DaemonCommand::Release { client_id }).await;
         }
     }
-}
-
-fn send_json_line(stream: &mut UnixStream, msg: &ServerMessage) -> io::Result<()> {
-    let mut encoded =
-        serde_json::to_string(msg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    encoded.push('\n');
-    stream.write_all(encoded.as_bytes())?;
-    stream.flush()
 }
 
 #[allow(clippy::too_many_arguments)]
