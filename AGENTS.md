@@ -13,9 +13,9 @@ Native macOS-aware Rust resource coordination daemon, heavy-command gate CLI (`f
   - `darwin-idle-maintenance.nix`, `home-idle-maintenance.nix`, and `nixos-idle-maintenance.nix`: `services.idle-maintenance` modules backed by `idle-maintenance-common.nix`.
 - **`src/`:** single-crate Rust implementation exposing two binaries:
   - `main.rs` and `bin/idle-maintenance.rs`: CLI entrypoints for `floodgate` and `idle-maintenance`.
-  - `lib.rs`, `core.rs`, `config.rs`, `protocol.rs`, `epoch.rs`, `paths.rs`, `shim.rs`, `idle.rs`, and `maintenance.rs`: pure domain logic, configuration validation, protocol types, and maintenance IR evaluation.
-  - `daemon.rs`, `client.rs`, `jobserver.rs`, `process_tree.rs`, and `telemetry.rs`: Unix-socket admission daemon, GNU Make 4.4 FIFO jobserver, process-tree tracking, and platform telemetry edges.
-- **`tests/`:** integration suites (`integration.rs`, `maintenance.rs`), shell check script (`tests/checks/mk-shim-dir-check.sh`), and YAML/shell fixtures under `tests/fixtures/`.
+  - `lib.rs`, `core/` (`types`, `pressure`, `budget`, `idle_gate`, `scheduler`, `events`, `query`), `config.rs`, `protocol.rs`, `epoch.rs`, `paths.rs`, `shim.rs`, `idle.rs`, and `maintenance.rs`: pure `#![forbid(unsafe_code)]` domain logic, CEL event filtering, configuration validation, protocol types, and maintenance IR evaluation.
+  - `daemon.rs`, `client.rs`, `jobserver.rs`, `process_tree.rs`, and `telemetry.rs`: single-threaded Tokio Unix-socket admission/event daemon, synchronous CLI/shim client, GNU Make 4.4 FIFO jobserver, process-tree tracking, and platform telemetry edges.
+- **`tests/`:** integration suites (`tests/integration/`, `tests/maintenance.rs`), shell check script (`tests/checks/mk-shim-dir-check.sh`), and YAML/shell fixtures under `tests/fixtures/`.
 - **`plans/`:** declarative planning documents.
 
 ## Build and test
