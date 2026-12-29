@@ -1,7 +1,7 @@
 use crate::support::{FakeTelemetry, start_test_daemon, wait_for_status};
+use floodgate::client::{DaemonStatusRead, read_status, send_cap_update};
 use nix::fcntl::{OFlag, open};
 use nix::sys::stat::Mode;
-use resource_gate::client::{DaemonStatusRead, read_status, send_cap_update};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use tempfile::TempDir;
 

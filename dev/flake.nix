@@ -1,5 +1,5 @@
 {
-  description = "Development-only flake inputs for resource-gate";
+  description = "Development-only flake inputs for floodgate";
 
   inputs = {
     # Named with a `dev-` prefix so `flake-parts` `partitions` (`inputs //

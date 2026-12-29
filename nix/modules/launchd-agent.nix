@@ -6,7 +6,7 @@
 }:
 let
   yamlFormat = pkgs.formats.yaml { };
-  configFile = yamlFormat.generate "resource-gate.yaml" cfg.settings;
+  configFile = yamlFormat.generate "floodgate.yaml" cfg.settings;
 in
 {
   enable = true;

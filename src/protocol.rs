@@ -81,7 +81,7 @@ pub enum ServerMessage {
         fifo_tokens: Option<usize>,
     },
     /// Requestor is a process-tree descendant of an active slot holder (e.g. an intermediate
-    /// wrapper stripped `RESOURCE_GATE_ACTIVE`): proceed immediately without consuming a slot.
+    /// wrapper stripped `FLOODGATE_ACTIVE`): proceed immediately without consuming a slot.
     Reentrant {
         ancestor_slot_id: u64,
         ancestor_pid: u32,
@@ -157,8 +157,8 @@ impl Default for IdleStatus {
     }
 }
 
-/// Atomic JSON status snapshot written by `resource-gate daemon` and consumed by
-/// `agentree-statusline` and `resource-gate status`.
+/// Atomic JSON status snapshot written by `floodgate daemon` and consumed by
+/// `agentree-statusline` and `floodgate status`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusSnapshot {
     pub schema_version: u32,

@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
-use resource_gate::maintenance::{
-    IR_SCHEMA_VERSION, InsideGateExecutor, MaintenanceConfig, QueueTicket, ResourceGateExecutor,
+use floodgate::maintenance::{
+    FloodgateExecutor, IR_SCHEMA_VERSION, InsideGateExecutor, MaintenanceConfig, QueueTicket,
     available_disk_gib, compute_status, drain_due_work, enqueue_ticket, format_drain_report,
     format_maintenance_status, now_secs,
 };
@@ -11,7 +11,7 @@ use std::process::ExitCode;
 #[command(
     name = "idle-maintenance",
     version,
-    about = "Idle-gated maintenance task runner driven by a typed YAML Cleanup IR and resource-gate --class idle"
+    about = "Idle-gated maintenance task runner driven by a typed YAML Cleanup IR and floodgate --class idle"
 )]
 struct Cli {
     /// Path to Cleanup IR YAML config (defaults to $XDG_CONFIG_HOME/idle-maintenance/config.yaml).
@@ -22,17 +22,17 @@ struct Cli {
     #[arg(long, global = true)]
     state_dir: Option<PathBuf>,
 
-    /// Override resource-gate daemon Unix socket path.
+    /// Override floodgate daemon Unix socket path.
     #[arg(long, global = true)]
     socket: Option<PathBuf>,
 
-    /// Override resource-gate daemon atomic JSON status file path.
+    /// Override floodgate daemon atomic JSON status file path.
     #[arg(long, global = true)]
     status_file: Option<PathBuf>,
 
-    /// Override path to the resource-gate executable.
+    /// Override path to the floodgate executable.
     #[arg(long, global = true)]
-    resource_gate_bin: Option<String>,
+    floodgate_bin: Option<String>,
 
     #[command(subcommand)]
     command: Commands,
@@ -57,14 +57,14 @@ enum Commands {
         json: bool,
     },
 
-    /// Execute due recurring tasks and queued tickets sequentially under resource-gate --class idle.
+    /// Execute due recurring tasks and queued tickets sequentially under floodgate --class idle.
     Drain {
         /// Print the ordered execution plan without running commands or mutating state.
         #[arg(long)]
         dry_run: bool,
 
         /// Re-check idle admission via daemon status.json instead of acquiring a nested idle lease
-        /// (used when invoked inside an outer `resource-gate run --class idle --try`).
+        /// (used when invoked inside an outer `floodgate run --class idle --try`).
         #[arg(long)]
         inside_gate: bool,
 
@@ -115,8 +115,8 @@ fn load_effective_config(cli: &Cli) -> Result<MaintenanceConfig, String> {
     if let Some(ref status) = cli.status_file {
         cfg.gate.status_file = Some(status.clone());
     }
-    if let Some(ref bin) = cli.resource_gate_bin {
-        cfg.gate.resource_gate_bin = bin.clone();
+    if let Some(ref bin) = cli.floodgate_bin {
+        cfg.gate.floodgate_bin = bin.clone();
     }
     cfg.validate().map_err(|e| e.to_string())?;
     Ok(cfg)
@@ -208,7 +208,7 @@ fn main() -> ExitCode {
                     &mut executor,
                 )
             } else {
-                let mut executor = ResourceGateExecutor;
+                let mut executor = FloodgateExecutor;
                 drain_due_work(
                     &cfg,
                     &state_dir,

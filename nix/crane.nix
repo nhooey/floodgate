@@ -7,7 +7,7 @@
 cli-plugins.lib.mkCraneChecks {
   inherit pkgs lib craneLib;
   root = ../.;
-  pname = "resource-gate";
+  pname = "floodgate";
   extraFilesets = [ ../tests/fixtures ];
   extraEnv = lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
     LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
@@ -15,6 +15,6 @@ cli-plugins.lib.mkCraneChecks {
   nextestArgs = "--no-fail-fast";
   includeBuildCheck = false;
   extraPackageArgs = {
-    meta.mainProgram = "resource-gate";
+    meta.mainProgram = "floodgate";
   };
 }

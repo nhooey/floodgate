@@ -1,12 +1,12 @@
 # Plans
 
-Declarative plan graphs for `resource-gate` live under `plans/`.
+Declarative plan graphs for `floodgate` live under `plans/`.
 
 ## Active plans
 
 | Plan                                                               | Owns                                                                                            |
 | ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------- |
-| [Hierarchical scheduling](Hierarchical%20scheduling/_0-overview.md) | Oldest-ancestor-first priority queuing, root-job identity propagation, and work-conserving backfilling for `resource-gate` heavy slots. |
+| [Hierarchical scheduling](Hierarchical%20scheduling/_0-overview.md) | Oldest-ancestor-first priority queuing, root-job identity propagation, and work-conserving backfilling for `floodgate` heavy slots. |
 
 ## CLI
 

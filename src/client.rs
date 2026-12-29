@@ -27,17 +27,17 @@ use std::time::Duration;
 pub const EX_TEMPFAIL: i32 = 75;
 
 /// Environment variable exported to gated child processes to prevent nested re-entrancy deadlocks.
-pub const ENV_ACTIVE: &str = "RESOURCE_GATE_ACTIVE";
+pub const ENV_ACTIVE: &str = "FLOODGATE_ACTIVE";
 /// Environment variable carrying the daemon-assigned slot ID into gated child processes.
-pub const ENV_SLOT_ID: &str = "RESOURCE_GATE_SLOT_ID";
+pub const ENV_SLOT_ID: &str = "FLOODGATE_SLOT_ID";
 /// Environment variable carrying the scheduling role (`primary`, `backfill`, `idle`, `reentrant`, `direct`) into gated children.
-pub const ENV_ROLE: &str = "RESOURCE_GATE_ROLE";
+pub const ENV_ROLE: &str = "FLOODGATE_ROLE";
 /// Environment variable selecting the default priority class (`interactive`, `normal`, `batch`, `idle`).
-pub const ENV_CLASS: &str = "RESOURCE_GATE_CLASS";
+pub const ENV_CLASS: &str = "FLOODGATE_CLASS";
 /// Environment variable carrying the task start epoch in milliseconds since Unix epoch.
-pub const ENV_TASK_EPOCH: &str = "RESOURCE_GATE_TASK_EPOCH";
+pub const ENV_TASK_EPOCH: &str = "FLOODGATE_TASK_EPOCH";
 /// Optional override for the `taskpolicy` binary path (primarily for testing).
-pub const ENV_TASKPOLICY_BIN: &str = "RESOURCE_GATE_TASKPOLICY_BIN";
+pub const ENV_TASKPOLICY_BIN: &str = "FLOODGATE_TASKPOLICY_BIN";
 
 /// Exit code returned by macOS `/usr/sbin/taskpolicy -b` when `setpriority()` fails with `EPERM`
 /// inside `sandbox-exec` (sysexits `EX_SOFTWARE`).
@@ -64,7 +64,7 @@ fn is_permission_denied(err: &io::Error) -> bool {
         || matches!(err.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES))
 }
 
-/// Options for `resource-gate run`.
+/// Options for `floodgate run`.
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     pub socket_path: std::path::PathBuf,
@@ -141,18 +141,18 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
                 Ok(status_code)
             }
             Ok(IdleAcquireOutcome::Denied(reason)) => {
-                eprintln!("resource-gate: idle admission denied: {reason}");
+                eprintln!("floodgate: idle admission denied: {reason}");
                 Ok(skip_code)
             }
             Err(err) if is_permission_denied(&err) => {
                 eprintln!(
-                    "resource-gate: idle admission denied (permission denied connecting to {}: {err}; configure runtime_dir or RESOURCE_GATE_RUNTIME_DIR)",
+                    "floodgate: idle admission denied (permission denied connecting to {}: {err}; configure runtime_dir or FLOODGATE_RUNTIME_DIR)",
                     opts.socket_path.display()
                 );
                 Ok(skip_code)
             }
             Err(err) => {
-                eprintln!("resource-gate: idle admission denied (daemon unavailable: {err})");
+                eprintln!("floodgate: idle admission denied (daemon unavailable: {err})");
                 Ok(skip_code)
             }
         };
@@ -225,7 +225,7 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
         ),
         Err(err) if is_permission_denied(&err) => {
             eprintln!(
-                "resource-gate: warning: permission denied connecting to {} ({err}); likely sandboxed — configure runtime_dir or RESOURCE_GATE_RUNTIME_DIR, running directly",
+                "floodgate: warning: permission denied connecting to {} ({err}); likely sandboxed — configure runtime_dir or FLOODGATE_RUNTIME_DIR, running directly",
                 opts.socket_path.display()
             );
             (
@@ -239,7 +239,7 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
             )
         }
         Err(err) => {
-            eprintln!("resource-gate: warning: daemon unavailable ({err}), running directly");
+            eprintln!("floodgate: warning: daemon unavailable ({err}), running directly");
             (
                 None,
                 None,
@@ -491,7 +491,7 @@ fn resolve_taskpolicy_invocation(bin: &Path, qos: QosTier) -> Option<Vec<&'stati
                 Some(vec!["-c", "utility"])
             } else {
                 eprintln!(
-                    "resource-gate: warning: taskpolicy -c utility unavailable (likely sandboxed); executing command directly"
+                    "floodgate: warning: taskpolicy -c utility unavailable (likely sandboxed); executing command directly"
                 );
                 None
             }
@@ -501,12 +501,12 @@ fn resolve_taskpolicy_invocation(bin: &Path, qos: QosTier) -> Option<Vec<&'stati
                 Some(vec!["-b"])
             } else if probe_taskpolicy(bin, &["-c", "utility"]) {
                 eprintln!(
-                    "resource-gate: warning: taskpolicy -b denied (exit {TASKPOLICY_EPERM_EXIT_CODE} / EPERM, likely sandboxed); falling back to taskpolicy -c utility"
+                    "floodgate: warning: taskpolicy -b denied (exit {TASKPOLICY_EPERM_EXIT_CODE} / EPERM, likely sandboxed); falling back to taskpolicy -c utility"
                 );
                 Some(vec!["-c", "utility"])
             } else {
                 eprintln!(
-                    "resource-gate: warning: taskpolicy -b and -c utility unavailable (likely sandboxed); executing command directly"
+                    "floodgate: warning: taskpolicy -b and -c utility unavailable (likely sandboxed); executing command directly"
                 );
                 None
             }
@@ -559,7 +559,7 @@ fn spawn_and_forward_signals(
         .map(PathBuf::from);
     let use_taskpolicy = (cfg!(target_os = "macos") || custom_taskpolicy.is_some())
         && !no_taskpolicy
-        && env::var_os("RESOURCE_GATE_NO_TASKPOLICY").is_none_or(|v| v != "1");
+        && env::var_os("FLOODGATE_NO_TASKPOLICY").is_none_or(|v| v != "1");
 
     let taskpolicy_bin = custom_taskpolicy.unwrap_or_else(|| PathBuf::from("/usr/sbin/taskpolicy"));
     let taskpolicy_args = if use_taskpolicy {
@@ -600,7 +600,7 @@ fn spawn_and_forward_signals(
                 && (is_permission_denied(&err) || err.kind() == io::ErrorKind::NotFound) =>
         {
             eprintln!(
-                "resource-gate: warning: failed to launch taskpolicy ({err}); executing command directly"
+                "floodgate: warning: failed to launch taskpolicy ({err}); executing command directly"
             );
             let mut fallback = build_direct();
             apply_slot_env(&mut fallback, slot_env.as_ref());
@@ -729,7 +729,7 @@ fn is_pid_alive(pid: u32) -> bool {
     }
 }
 
-/// Format status output for `resource-gate status [--json]`.
+/// Format status output for `floodgate status [--json]`.
 pub fn format_status(read: &DaemonStatusRead, json: bool) -> io::Result<String> {
     if json {
         let value = match read {
@@ -755,9 +755,9 @@ pub fn format_status(read: &DaemonStatusRead, json: bool) -> io::Result<String> 
     }
 
     match read {
-        DaemonStatusRead::Offline => Ok("resource-gate: offline".to_string()),
+        DaemonStatusRead::Offline => Ok("floodgate: offline".to_string()),
         DaemonStatusRead::PermissionDenied { path, error } => Ok(format!(
-            "resource-gate: permission denied reading {} ({error})\n  hint: likely running inside a sandbox; configure runtime_dir or RESOURCE_GATE_RUNTIME_DIR",
+            "floodgate: permission denied reading {} ({error})\n  hint: likely running inside a sandbox; configure runtime_dir or FLOODGATE_RUNTIME_DIR",
             path.display()
         )),
         DaemonStatusRead::Online(s) => {
@@ -795,7 +795,7 @@ pub fn format_status(read: &DaemonStatusRead, json: bool) -> io::Result<String> 
                 .map(|ms| format!(", median ~{}", format_duration_short(ms / 1000)))
                 .unwrap_or_default();
             let mut out = format!(
-                "resource-gate: online (pid {})\n  pressure:    {} (for {age_str}, kernel level {} [{}], avail {avail_str})\n  paging:      swap-in {:.1} MiB/s, swap-out {:.1} MiB/s, headroom {headroom_str}\n  heavy slots: {}/{} active, {} queued{queue_summary}{median_str}\n  idle:        {human_idle_str}, power {}, lease {idle_lease_str}\n  jobserver:   {}/{} in use (target {})\n  memory:      compressor {:.2} GiB, swap {:.2} GiB\n  thermal:     {} (qos {}, cpu {cpu_str}, load1m {:.2})",
+                "floodgate: online (pid {})\n  pressure:    {} (for {age_str}, kernel level {} [{}], avail {avail_str})\n  paging:      swap-in {:.1} MiB/s, swap-out {:.1} MiB/s, headroom {headroom_str}\n  heavy slots: {}/{} active, {} queued{queue_summary}{median_str}\n  idle:        {human_idle_str}, power {}, lease {idle_lease_str}\n  jobserver:   {}/{} in use (target {})\n  memory:      compressor {:.2} GiB, swap {:.2} GiB\n  thermal:     {} (qos {}, cpu {cpu_str}, load1m {:.2})",
                 s.daemon_pid,
                 s.pressure.state,
                 s.telemetry.raw_pressure_level,
@@ -910,7 +910,7 @@ pub fn format_queued_notice(
         format!("; held by: {}", items.join(", "))
     };
     format!(
-        "resource-gate: waiting ({pos_part}, class {priority_class}, slots {active_slots}/{slot_limit}, mem {memory_pressure}, thermal {thermal_state}{eta_part}): {reason}{holder_part}"
+        "floodgate: waiting ({pos_part}, class {priority_class}, slots {active_slots}/{slot_limit}, mem {memory_pressure}, thermal {thermal_state}{eta_part}): {reason}{holder_part}"
     )
 }
 

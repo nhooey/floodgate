@@ -12,7 +12,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const APP_NAME: &str = "resource-gate";
+pub const APP_NAME: &str = "floodgate";
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
 /// Default process names recognized as potential GNU Make FIFO jobserver token holders.
@@ -72,7 +72,7 @@ impl From<serde_yaml_ng::Error> for ConfigError {
 }
 
 /// Resolve the default YAML config file path:
-/// `$XDG_CONFIG_HOME/resource-gate/config.yaml`, falling back to `~/.config/resource-gate/config.yaml`.
+/// `$XDG_CONFIG_HOME/floodgate/config.yaml`, falling back to `~/.config/floodgate/config.yaml`.
 pub fn default_config_path() -> Result<PathBuf, ConfigError> {
     cli_plugin_config::xdg_config_path(APP_NAME).map_err(ConfigError::from)
 }
@@ -715,7 +715,7 @@ impl ShimClassRule {
     }
 }
 
-/// Configuration for a single tool shimmed via `resource-gate`'s multi-call `argv[0]` dispatcher.
+/// Configuration for a single tool shimmed via `floodgate`'s multi-call `argv[0]` dispatcher.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ShimToolConfig {
@@ -768,7 +768,7 @@ pub struct ShimToolConfig {
     #[serde(default = "default_true", alias = "skip-plus-prefix")]
     pub skip_plus_prefix: bool,
 
-    /// Default priority class when `RESOURCE_GATE_CLASS` is not set and no class rule matches.
+    /// Default priority class when `FLOODGATE_CLASS` is not set and no class rule matches.
     #[serde(default)]
     pub class: PriorityClass,
 
@@ -831,7 +831,7 @@ impl Default for ShimToolConfig {
     }
 }
 
-/// Top-level YAML configuration for `resource-gate`.
+/// Top-level YAML configuration for `floodgate`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -883,15 +883,15 @@ impl Config {
     /// Load and validate YAML configuration via `cli-plugin-config`.
     ///
     /// - If `path` is `Some(p)`, the file must exist and be valid YAML.
-    /// - If `path` is `None`, loads `$XDG_CONFIG_HOME/resource-gate/config.yaml` (or
-    ///   `~/.config/resource-gate/config.yaml`) if present, otherwise uses defaults.
-    /// - Applies `RESOURCE_GATE__*` environment variable overrides on top of file values.
+    /// - If `path` is `None`, loads `$XDG_CONFIG_HOME/floodgate/config.yaml` (or
+    ///   `~/.config/floodgate/config.yaml`) if present, otherwise uses defaults.
+    /// - Applies `FLOODGATE__*` environment variable overrides on top of file values.
     pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
         let loaded: Loaded<Self> = cli_plugin_config::load_xdg(APP_NAME, "{}", path, None, &[])?;
         loaded.value.validate()?;
         if loaded.value.budget.interactive_pcore_reserve.is_some() {
             eprintln!(
-                "resource-gate: warning: budget.interactive_pcore_reserve is deprecated; use budget.interactive_reserve"
+                "floodgate: warning: budget.interactive_pcore_reserve is deprecated; use budget.interactive_reserve"
             );
         }
         Ok(loaded.value)
@@ -1428,24 +1428,21 @@ budget:
     fn env_overrides_apply_on_top_of_yaml_and_preserve_humantime_bands() {
         let yaml = include_str!("../tests/fixtures/config/env-override-base.yaml");
         let env = BTreeMap::from([
+            ("FLOODGATE__SAMPLING__TICK".to_string(), "3s".to_string()),
             (
-                "RESOURCE_GATE__SAMPLING__TICK".to_string(),
-                "3s".to_string(),
-            ),
-            (
-                "RESOURCE_GATE__SAMPLING__RATE_WINDOW".to_string(),
+                "FLOODGATE__SAMPLING__RATE_WINDOW".to_string(),
                 "20s".to_string(),
             ),
             (
-                "RESOURCE_GATE__BUDGET__INTERACTIVE_PCORE_RESERVE".to_string(),
+                "FLOODGATE__BUDGET__INTERACTIVE_PCORE_RESERVE".to_string(),
                 "4".to_string(),
             ),
             (
-                "RESOURCE_GATE__STARVATION__MAX_WAIT".to_string(),
+                "FLOODGATE__STARVATION__MAX_WAIT".to_string(),
                 "15m".to_string(),
             ),
             (
-                "RESOURCE_GATE__THERMAL__FAIR".to_string(),
+                "FLOODGATE__THERMAL__FAIR".to_string(),
                 "pressured".to_string(),
             ),
         ]);
@@ -1457,7 +1454,7 @@ budget:
             }),
             &env,
         )
-        .expect("layered YAML + RESOURCE_GATE__* env should load");
+        .expect("layered YAML + FLOODGATE__* env should load");
 
         assert_eq!(cfg.sampling.tick, Duration::from_secs(3));
         assert_eq!(cfg.sampling.rate_window, Duration::from_secs(20));
@@ -1476,7 +1473,7 @@ budget:
     #[test]
     fn to_policy_config_propagates_all_state_budgets_and_runtime_fields() {
         let yaml = r#"
-runtime_dir: /tmp/resource-gate-test
+runtime_dir: /tmp/floodgate-test
 build_process_names: [cargo, rustc, bazel]
 budget:
   interactive_reserve: 1
@@ -1498,10 +1495,7 @@ budget:
     qos: background
 "#;
         let cfg = Config::from_yaml_str(yaml).expect("valid YAML should load");
-        assert_eq!(
-            cfg.runtime_dir,
-            Some(PathBuf::from("/tmp/resource-gate-test"))
-        );
+        assert_eq!(cfg.runtime_dir, Some(PathBuf::from("/tmp/floodgate-test")));
         assert_eq!(cfg.build_process_names, vec!["cargo", "rustc", "bazel"]);
 
         let policy = cfg.to_policy_config();
@@ -1532,7 +1526,7 @@ budget:
     #[test]
     fn default_config_path_uses_posix_xdg() {
         let path = default_config_path().expect("XDG config path should resolve");
-        assert!(path.ends_with("resource-gate/config.yaml"));
+        assert!(path.ends_with("floodgate/config.yaml"));
         assert!(!path.to_string_lossy().contains("Application Support"));
     }
 
