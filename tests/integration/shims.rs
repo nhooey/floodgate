@@ -297,10 +297,20 @@ fn nix_shim_exempts_lightweight_commands_and_demotes_direnv_builds_to_bulk() {
     let mut primary = TestClient::connect_and_acquire(&paths.socket_path, "wedged-devenv-build");
     assert!(matches!(primary.next_msg(), ServerMessage::Granted { .. }));
 
-    // 1. Lightweight Nix commands pass through immediately without waiting on the full slot!
+    // 1. Lightweight Nix commands and exec wrappers pass through immediately without waiting!
     for lightweight in [
         &["develop", "--command", "bb", "check"][..],
         &["develop", ".#analysis", "-c", "git", "perf", "push"],
+        &["shell", "nixpkgs#jq", "-c", "jq", "."],
+        &[
+            "--extra-experimental-features",
+            "nix-command flakes",
+            "run",
+            "github:org/repo",
+            "--",
+            "verify",
+            "--json",
+        ],
         &["eval", ".#packages.aarch64-darwin.default.name"],
         &["fmt"],
         &["build", "--dry-run", ".#default"],

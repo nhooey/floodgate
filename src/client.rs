@@ -3,7 +3,7 @@ use crate::core::{
     HolderSummary, IdleAdmissionRequest, MemoryPressure, PriorityClass, QosTier, SlotRole,
     ThermalState,
 };
-use crate::epoch::resolve_task_epoch;
+use crate::epoch::{collect_ancestors, resolve_task_epoch_from_ancestors};
 use crate::idle::HumanIdleReading;
 use crate::paths::GatePaths;
 use crate::protocol::{ClientRequest, ServerMessage, StatusSnapshot};
@@ -30,7 +30,7 @@ pub const EX_TEMPFAIL: i32 = 75;
 pub const ENV_ACTIVE: &str = "RESOURCE_GATE_ACTIVE";
 /// Environment variable carrying the daemon-assigned slot ID into gated child processes.
 pub const ENV_SLOT_ID: &str = "RESOURCE_GATE_SLOT_ID";
-/// Environment variable carrying the scheduling role (`primary`, `idle`, `direct`) into gated children.
+/// Environment variable carrying the scheduling role (`primary`, `backfill`, `idle`, `reentrant`, `direct`) into gated children.
 pub const ENV_ROLE: &str = "RESOURCE_GATE_ROLE";
 /// Environment variable selecting the default priority class (`interactive`, `normal`, `batch`, `idle`).
 pub const ENV_CLASS: &str = "RESOURCE_GATE_CLASS";
@@ -158,54 +158,99 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
         };
     }
 
-    let resolved_epoch_ms =
-        resolve_task_epoch(opts.task_epoch_ms, &opts.ancestor_stop_list, now_ms());
+    let ancestors = collect_ancestors(std::process::id());
+    let resolved_epoch_ms = resolve_task_epoch_from_ancestors(
+        opts.task_epoch_ms,
+        &ancestors,
+        &opts.ancestor_stop_list,
+        now_ms(),
+    );
+    let ancestor_pids: Vec<u32> = ancestors
+        .iter()
+        .skip(1)
+        .map(|a| a.pid)
+        .filter(|&pid| pid > 1)
+        .collect();
 
-    let (mut held_stream, slot_id, spawn_qos, role_str, granted_fifo, granted_fifo_tokens) =
-        match acquire_slot(
-            &opts.socket_path,
-            &command_summary,
-            opts.class,
-            resolved_epoch_ms,
-            opts.allow_backfill,
-        ) {
-            Ok(acquired) => {
-                let role_str = match acquired.role {
-                    SlotRole::Primary => "primary",
-                    SlotRole::Backfill => "backfill",
-                    SlotRole::Idle => "idle",
+    let (
+        mut held_stream,
+        slot_id,
+        spawn_qos,
+        role_str,
+        granted_fifo,
+        granted_fifo_tokens,
+        skip_taskpolicy,
+    ) = match acquire_slot(
+        &opts.socket_path,
+        &command_summary,
+        opts.class,
+        resolved_epoch_ms,
+        opts.allow_backfill,
+        ancestor_pids,
+    ) {
+        Ok(AcquireOutcome::Granted(acquired)) => {
+            let role_str = match acquired.role {
+                SlotRole::Primary => "primary",
+                SlotRole::Backfill => "backfill",
+                SlotRole::Idle => "idle",
+            };
+            // When the daemon enforces Background QoS live via PRIO_DARWIN_BG on backfill slots,
+            // spawn unclamped (Default) so sandbox-exec does not EPERM on `taskpolicy -b` and so
+            // live promotion (`clear_background_qos`) restores full P-core scheduling rather than
+            // remaining permanently clamped by `taskpolicy -c utility`.
+            let spawn_qos =
+                if acquired.role == SlotRole::Backfill && acquired.qos == QosTier::Background {
+                    QosTier::Default
+                } else {
+                    acquired.qos
                 };
-                // When the daemon enforces Background QoS live via PRIO_DARWIN_BG on backfill slots,
-                // spawn unclamped (Default) so sandbox-exec does not EPERM on `taskpolicy -b` and so
-                // live promotion (`clear_background_qos`) restores full P-core scheduling rather than
-                // remaining permanently clamped by `taskpolicy -c utility`.
-                let spawn_qos =
-                    if acquired.role == SlotRole::Backfill && acquired.qos == QosTier::Background {
-                        QosTier::Default
-                    } else {
-                        acquired.qos
-                    };
-                (
-                    Some(acquired.stream),
-                    Some(acquired.slot_id),
-                    spawn_qos,
-                    role_str,
-                    acquired.jobserver_fifo,
-                    acquired.fifo_tokens,
-                )
-            }
-            Err(err) if is_permission_denied(&err) => {
-                eprintln!(
-                    "resource-gate: warning: permission denied connecting to {} ({err}); likely sandboxed — configure runtime_dir or RESOURCE_GATE_RUNTIME_DIR, running directly",
-                    opts.socket_path.display()
-                );
-                (None, None, QosTier::Default, "direct", None, None)
-            }
-            Err(err) => {
-                eprintln!("resource-gate: warning: daemon unavailable ({err}), running directly");
-                (None, None, QosTier::Default, "direct", None, None)
-            }
-        };
+            (
+                Some(acquired.stream),
+                Some(acquired.slot_id),
+                spawn_qos,
+                role_str,
+                acquired.jobserver_fifo,
+                acquired.fifo_tokens,
+                opts.no_taskpolicy,
+            )
+        }
+        Ok(AcquireOutcome::Reentrant { ancestor_slot_id }) => (
+            None,
+            Some(ancestor_slot_id),
+            QosTier::Default,
+            "reentrant",
+            None,
+            None,
+            true,
+        ),
+        Err(err) if is_permission_denied(&err) => {
+            eprintln!(
+                "resource-gate: warning: permission denied connecting to {} ({err}); likely sandboxed — configure runtime_dir or RESOURCE_GATE_RUNTIME_DIR, running directly",
+                opts.socket_path.display()
+            );
+            (
+                None,
+                None,
+                QosTier::Default,
+                "direct",
+                None,
+                None,
+                opts.no_taskpolicy,
+            )
+        }
+        Err(err) => {
+            eprintln!("resource-gate: warning: daemon unavailable ({err}), running directly");
+            (
+                None,
+                None,
+                QosTier::Default,
+                "direct",
+                None,
+                None,
+                opts.no_taskpolicy,
+            )
+        }
+    };
 
     let mut effective_command = opts.command.clone();
     let mut extra_env = Vec::new();
@@ -221,7 +266,7 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
             role_str,
             effective_slots,
         ));
-        if role_str != "direct" {
+        if role_str != "direct" && role_str != "reentrant" {
             let effective_fifo = if overrides.jobserver_fifo.is_some() {
                 granted_fifo.as_ref().or(overrides.jobserver_fifo.as_ref())
             } else {
@@ -244,7 +289,7 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
         &effective_command,
         opts.arg0.as_deref(),
         spawn_qos,
-        opts.no_taskpolicy,
+        skip_taskpolicy,
         Some(SlotEnv {
             slot_id,
             role: role_str,
@@ -314,13 +359,19 @@ struct AcquiredSlot {
     fifo_tokens: Option<usize>,
 }
 
+enum AcquireOutcome {
+    Granted(AcquiredSlot),
+    Reentrant { ancestor_slot_id: u64 },
+}
+
 fn acquire_slot(
     socket_path: &Path,
     command_summary: &str,
     priority_class: PriorityClass,
     task_epoch_ms: u64,
     allow_backfill: bool,
-) -> io::Result<AcquiredSlot> {
+    ancestor_pids: Vec<u32>,
+) -> io::Result<AcquireOutcome> {
     let mut stream = UnixStream::connect(socket_path)?;
     let req = ClientRequest::Acquire {
         pid: std::process::id(),
@@ -328,6 +379,7 @@ fn acquire_slot(
         priority_class,
         task_epoch_ms: Some(task_epoch_ms),
         allow_backfill,
+        ancestor_pids,
     };
     let mut encoded =
         serde_json::to_string(&req).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -361,14 +413,19 @@ fn acquire_slot(
                 fifo_tokens,
                 ..
             } => {
-                return Ok(AcquiredSlot {
+                return Ok(AcquireOutcome::Granted(AcquiredSlot {
                     stream,
                     slot_id,
                     role,
                     qos,
                     jobserver_fifo: jobserver_fifo.map(PathBuf::from),
                     fifo_tokens,
-                });
+                }));
+            }
+            ServerMessage::Reentrant {
+                ancestor_slot_id, ..
+            } => {
+                return Ok(AcquireOutcome::Reentrant { ancestor_slot_id });
             }
             ServerMessage::Queued {
                 position,

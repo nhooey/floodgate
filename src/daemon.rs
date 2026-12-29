@@ -32,6 +32,7 @@ enum DaemonCommand {
         priority_class: PriorityClass,
         task_epoch_ms: Option<u64>,
         allow_backfill: bool,
+        ancestor_pids: Vec<u32>,
         reply: Sender<ServerMessage>,
     },
     ReportChildPid {
@@ -392,37 +393,47 @@ fn run_daemon_inner(
                 priority_class,
                 task_epoch_ms,
                 allow_backfill,
+                ancestor_pids,
                 reply,
             } => {
-                clients.insert(client_id, reply);
-                let enqueued_at_ms = last_sample.timestamp_ms;
-                let resolved_epoch = task_epoch_ms.filter(|&ms| ms > 0).unwrap_or(enqueued_at_ms);
-                let req = QueuedRequest {
-                    id: client_id,
-                    pid,
-                    command,
-                    enqueued_at_ms,
-                    priority_class,
-                    task_epoch_ms: resolved_epoch,
-                    allow_backfill,
-                };
-                let new_budget = compute_budget(
-                    &topology,
-                    &controller,
-                    &config.policy,
-                    &state.cap_override,
-                    state.active_holders.len(),
-                    state.queue_head_wait_ms(enqueued_at_ms),
-                );
-                let (next_state, events) = state.enqueue_with_priority(
-                    req,
-                    &new_budget,
-                    enqueued_at_ms,
-                    &config.policy.priority,
-                );
-                state = next_state;
-                budget = new_budget;
-                (events, None)
+                if let Some(ancestor) = state.find_ancestor_holder(&ancestor_pids) {
+                    let msg = ServerMessage::Reentrant {
+                        ancestor_slot_id: ancestor.id,
+                        ancestor_pid: ancestor.pid,
+                    };
+                    (Vec::new(), Some((reply, msg)))
+                } else {
+                    clients.insert(client_id, reply);
+                    let enqueued_at_ms = last_sample.timestamp_ms;
+                    let resolved_epoch =
+                        task_epoch_ms.filter(|&ms| ms > 0).unwrap_or(enqueued_at_ms);
+                    let req = QueuedRequest {
+                        id: client_id,
+                        pid,
+                        command,
+                        enqueued_at_ms,
+                        priority_class,
+                        task_epoch_ms: resolved_epoch,
+                        allow_backfill,
+                    };
+                    let new_budget = compute_budget(
+                        &topology,
+                        &controller,
+                        &config.policy,
+                        &state.cap_override,
+                        state.active_holders.len(),
+                        state.queue_head_wait_ms(enqueued_at_ms),
+                    );
+                    let (next_state, events) = state.enqueue_with_priority(
+                        req,
+                        &new_budget,
+                        enqueued_at_ms,
+                        &config.policy.priority,
+                    );
+                    state = next_state;
+                    budget = new_budget;
+                    (events, None)
+                }
             }
             DaemonCommand::ReportChildPid {
                 client_id,
@@ -909,6 +920,7 @@ fn handle_client_connection(client_id: u64, stream: UnixStream, tx: Sender<Daemo
             priority_class,
             task_epoch_ms,
             allow_backfill,
+            ancestor_pids,
         } => {
             let (reply_tx, reply_rx) = mpsc::channel();
             if tx
@@ -919,6 +931,7 @@ fn handle_client_connection(client_id: u64, stream: UnixStream, tx: Sender<Daemo
                     priority_class,
                     task_epoch_ms,
                     allow_backfill,
+                    ancestor_pids,
                     reply: reply_tx,
                 })
                 .is_err()

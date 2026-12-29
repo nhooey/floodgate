@@ -106,6 +106,9 @@ const BUILTIN_TOOL_PASSTHROUGHS: &[BuiltinToolPassthrough] = &[
             &["derivation", "show"],
             &["develop", "--command"],
             &["develop", "-c"],
+            &["shell", "--command"],
+            &["shell", "-c"],
+            &["run"],
             &["help"],
         ],
         flags: &["--dry-run", "--version", "--help"],
@@ -1068,6 +1071,18 @@ mod tests {
                     "--command",
                     "sh",
                 ],
+                &["shell", "nixpkgs#jq", "-c", "jq", "."],
+                &["shell", "nixpkgs#jq", "--command", "jq", "."],
+                &["run", ".#tool"],
+                &[
+                    "--extra-experimental-features",
+                    "nix-command flakes",
+                    "run",
+                    "github:org/repo",
+                    "--",
+                    "verify",
+                    "--json",
+                ],
                 &["eval", ".#packages.aarch64-darwin.default.name"],
                 &[
                     "--extra-experimental-features",
@@ -1108,7 +1123,7 @@ mod tests {
                 &["develop"],
                 &["develop", ".#analysis"],
                 &["--option", "extra-arg", "--dry-run", "build", ".#default"],
-                &["run", ".#tool", "--", "--dry-run"],
+                &["build", ".#default", "--", "--dry-run"],
             ] {
                 assert!(
                     should_gate_invocation("nix", &s(heavy), rule),

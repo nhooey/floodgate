@@ -2017,6 +2017,26 @@ impl GateState {
             .max()
     }
 
+    /// Return the first active heavy or idle slot holder whose `pid` or `child_pid` appears
+    /// in `ancestor_pids` (ignoring PID `<= 1`).
+    ///
+    /// Prevents nested self-deadlocks when a gated process tree strips `RESOURCE_GATE_ACTIVE`
+    /// before invoking a child command.
+    pub fn find_ancestor_holder(&self, ancestor_pids: &[u32]) -> Option<&Holder> {
+        if ancestor_pids.is_empty() {
+            return None;
+        }
+        self.active_holders
+            .iter()
+            .chain(self.active_idle_holder.iter())
+            .find(|holder| {
+                (holder.pid > 1 && ancestor_pids.contains(&holder.pid))
+                    || holder
+                        .child_pid
+                        .is_some_and(|cpid| cpid > 1 && ancestor_pids.contains(&cpid))
+            })
+    }
+
     /// Median duration of recent completed heavy-slot holders (outlier-resistant against wedged jobs).
     pub fn median_slot_duration_ms(&self) -> Option<u64> {
         if self.recent_durations_ms.is_empty() {
@@ -4132,5 +4152,56 @@ mod tests {
         );
         let parsed: PriorityClass = serde_json::from_str("\"bulk\"").unwrap();
         assert_eq!(parsed, PriorityClass::Batch);
+    }
+
+    #[test]
+    fn find_ancestor_holder_detects_active_heavy_and_idle_ancestors() {
+        let mut state = GateState::new();
+        state.active_holders.push(Holder {
+            id: 42,
+            pid: 16_368,
+            command: "nix run ...".to_string(),
+            acquired_at_ms: 1_000,
+            qos: QosTier::Default,
+            role: SlotRole::Primary,
+            priority_class: PriorityClass::Interactive,
+            task_epoch_ms: 1_000,
+            child_pid: Some(16_369),
+            fifo_path: None,
+        });
+        state.active_idle_holder = Some(Holder {
+            id: 99,
+            pid: 20_000,
+            command: "idle-maint".to_string(),
+            acquired_at_ms: 2_000,
+            qos: QosTier::Background,
+            role: SlotRole::Idle,
+            priority_class: PriorityClass::Idle,
+            task_epoch_ms: 2_000,
+            child_pid: Some(20_001),
+            fifo_path: None,
+        });
+
+        // Matches outer wrapper PID, direct child PID, and idle holder PID.
+        assert_eq!(
+            state.find_ancestor_holder(&[16_368, 500, 1]).map(|h| h.id),
+            Some(42)
+        );
+        assert_eq!(
+            state
+                .find_ancestor_holder(&[16_369, 16_368, 500])
+                .map(|h| h.id),
+            Some(42)
+        );
+        assert_eq!(
+            state
+                .find_ancestor_holder(&[20_001, 20_000, 1])
+                .map(|h| h.id),
+            Some(99)
+        );
+
+        // Unrelated ancestor chain or empty list returns None.
+        assert_eq!(state.find_ancestor_holder(&[30_000, 500, 1]), None);
+        assert_eq!(state.find_ancestor_holder(&[]), None);
     }
 }

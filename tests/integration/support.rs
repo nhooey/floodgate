@@ -13,9 +13,14 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
+
+// Synthetic non-ancestor PIDs for mock socket clients so real subprocesses spawned by
+// integration tests are not misidentified as descendants of an unrelated `TestClient` holder.
+static NEXT_SYNTHETIC_CLIENT_PID: AtomicU32 = AtomicU32::new(900_000);
 
 pub const GIB: u64 = 1024 * 1024 * 1024;
 pub const PAGES_PER_MIB_16K: u64 = 64;
@@ -218,11 +223,12 @@ impl TestClient {
             .set_read_timeout(Some(Duration::from_secs(15)))
             .expect("set timeout");
         let req = ClientRequest::Acquire {
-            pid: std::process::id(),
+            pid: NEXT_SYNTHETIC_CLIENT_PID.fetch_add(1, Ordering::Relaxed),
             command: command.to_string(),
             priority_class,
             task_epoch_ms,
             allow_backfill,
+            ancestor_pids: Vec::new(),
         };
         let mut line = serde_json::to_string(&req).unwrap();
         line.push('\n');

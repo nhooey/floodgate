@@ -420,3 +420,59 @@ fn nested_resource_gate_run_passes_through_without_deadlocking() {
 
     handle.stop().unwrap();
 }
+
+#[test]
+fn nested_command_with_stripped_env_bypasses_via_ancestor_pid_without_deadlocking() {
+    let tmp = TempDir::new().unwrap();
+    let tel = FakeTelemetry::nominal();
+    // heavy_slots = 1 would self-deadlock if the grandchild queued behind its own ancestor
+    // after RESOURCE_GATE_ACTIVE is stripped from the environment.
+    let (paths, handle) = start_test_daemon(&tmp, tel, 1);
+    let bin = env!("CARGO_BIN_EXE_resource-gate");
+
+    let script = format!(
+        "outer_slot=\"$RESOURCE_GATE_SLOT_ID\"; \
+         unset RESOURCE_GATE_ACTIVE RESOURCE_GATE_ROLE RESOURCE_GATE_SLOT_ID; \
+         inner=\"$({bin} --socket '{}' run --no-taskpolicy -- /bin/sh -c 'printf \"%s|%s|%s\" \"$RESOURCE_GATE_ACTIVE\" \"$RESOURCE_GATE_ROLE\" \"$RESOURCE_GATE_SLOT_ID\"')\"; \
+         printf '%s>>%s' \"$outer_slot\" \"$inner\"",
+        paths.socket_path.display()
+    );
+
+    let out = Command::new(bin)
+        .env_remove("RESOURCE_GATE_ACTIVE")
+        .args([
+            "--socket",
+            paths.socket_path.to_str().unwrap(),
+            "run",
+            "--no-taskpolicy",
+            "--",
+            "/bin/sh",
+            "-c",
+            &script,
+        ])
+        .output()
+        .expect("nested run with stripped env should bypass via ancestor PID without deadlocking");
+
+    assert!(
+        out.status.success(),
+        "nested stripped-env run failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let (outer_slot, inner) = stdout
+        .split_once(">>")
+        .unwrap_or_else(|| panic!("unexpected output: {stdout}"));
+    let parts: Vec<&str> = inner.split('|').collect();
+    assert_eq!(parts.len(), 3, "unexpected inner output: {stdout}");
+    assert_eq!(
+        parts[0], "1",
+        "re-entrant run must re-stamp RESOURCE_GATE_ACTIVE=1"
+    );
+    assert_eq!(parts[1], "reentrant");
+    assert_eq!(
+        parts[2], outer_slot,
+        "re-entrant run should inherit ancestor slot id ({outer_slot}), got {stdout}"
+    );
+
+    handle.stop().unwrap();
+}
