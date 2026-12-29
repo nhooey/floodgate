@@ -1,6 +1,7 @@
 use crate::core::{
-    HardwareTopology, Holder, HolderSummary, MemoryPressure, PressureSignals, PressureState,
-    PriorityClass, QosTier, QueuedRequest, SlotRole, TelemetrySnapshot, ThermalState,
+    HardwareTopology, Holder, HolderSummary, JobProvenance, MemoryPressure, PressureSignals,
+    PressureState, PriorityClass, QosTier, QueueBlockReason, QueuedRequest, SlotRole,
+    TelemetrySnapshot, ThermalState,
 };
 use crate::idle::{HumanIdleReading, PowerSource};
 use serde::{Deserialize, Serialize};
@@ -28,6 +29,9 @@ pub enum ClientRequest {
         /// process-tree re-entrancy detection when an intermediate child strips env vars.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         ancestor_pids: Vec<u32>,
+        /// Structured job provenance (cwd, repo_root, tool, subcommand, initiator, optional label).
+        #[serde(default, skip_serializing_if = "JobProvenance::is_empty")]
+        provenance: JobProvenance,
     },
     ReportChildPid {
         pid: u32,
@@ -38,6 +42,8 @@ pub enum ClientRequest {
         min_human_idle_ms: u64,
         require_ac: bool,
         headless_is_idle: bool,
+        #[serde(default, skip_serializing_if = "JobProvenance::is_empty")]
+        provenance: JobProvenance,
     },
     SetCap {
         heavy_slots: Option<usize>,
@@ -61,6 +67,8 @@ pub enum ServerMessage {
         active_slots: usize,
         slot_limit: usize,
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blocked_by: Option<QueueBlockReason>,
         memory_pressure: MemoryPressure,
         thermal_state: ThermalState,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -102,7 +110,7 @@ pub enum ServerMessage {
 }
 
 /// Heavy-command slot summary embedded in `status.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HeavySlotsStatus {
     pub active: usize,
     pub limit: usize,
@@ -140,7 +148,7 @@ pub struct PressureStatus {
 }
 
 /// Human-idle telemetry and single-flight idle-class lease summary embedded in `status.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IdleStatus {
     pub human_idle: HumanIdleReading,
     pub power_source: PowerSource,

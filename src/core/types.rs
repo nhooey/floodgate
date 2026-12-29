@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 pub(super) const MIB: f64 = 1024.0 * 1024.0;
@@ -149,10 +150,11 @@ impl fmt::Display for ThermalState {
 }
 
 /// macOS `taskpolicy` QoS tier recommended by the daemon for newly admitted commands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QosTier {
     /// No `taskpolicy` QoS clamp: runs at standard default QoS so P-cores and E-cores are both used.
+    #[default]
     Default,
     /// `taskpolicy -c utility`: clamps to Utility QoS (strongly E-core-biased on Apple Silicon).
     Utility,
@@ -734,8 +736,214 @@ impl fmt::Display for BackfillBlockReason {
     }
 }
 
+/// Default tools whose real compilation work runs inside an external daemon (`nix-daemon`,
+/// `dockerd`, `bazel`, `sccache`) outside the gated client process subtree.
+pub const DEFAULT_OPAQUE_WORKER_TOOLS: &[&str] = &[
+    "nix",
+    "nix-build",
+    "nix-shell",
+    "nix-instantiate",
+    "docker",
+    "podman",
+    "bazel",
+    "sccache",
+];
+
+/// Whether a holder's CPU work runs inside its local process subtree or inside an external daemon.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerVisibility {
+    #[default]
+    LocalSubtree,
+    OpaqueWorker,
+}
+
+impl fmt::Display for WorkerVisibility {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LocalSubtree => write!(f, "local_subtree"),
+            Self::OpaqueWorker => write!(f, "opaque_worker"),
+        }
+    }
+}
+
+/// Classify whether `tool` delegates work to an external daemon outside the gated client subtree.
+pub fn classify_worker_visibility(
+    tool: Option<&str>,
+    opaque_worker_tools: &[String],
+) -> WorkerVisibility {
+    let Some(raw) = tool else {
+        return WorkerVisibility::LocalSubtree;
+    };
+    let name = Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw)
+        .trim();
+    if name.is_empty() {
+        return WorkerVisibility::LocalSubtree;
+    }
+    if opaque_worker_tools
+        .iter()
+        .any(|entry| entry.eq_ignore_ascii_case(name))
+    {
+        WorkerVisibility::OpaqueWorker
+    } else {
+        WorkerVisibility::LocalSubtree
+    }
+}
+
+/// Pure upward directory walk finding the nearest directory containing a `.git` file or directory.
+pub fn resolve_repo_root_with<F>(cwd: &Path, mut has_git_entry: F) -> Option<PathBuf>
+where
+    F: FnMut(&Path) -> bool,
+{
+    let mut current = Some(cwd);
+    while let Some(dir) = current {
+        if has_git_entry(dir) {
+            return Some(dir.to_path_buf());
+        }
+        current = dir.parent();
+    }
+    None
+}
+
+/// Structured job provenance attached to queued requests and active slot holders.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobProvenance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subcommand: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl JobProvenance {
+    pub fn is_empty(&self) -> bool {
+        self.cwd.is_none()
+            && self.repo_root.is_none()
+            && self.tool.is_none()
+            && self.subcommand.is_none()
+            && self.initiator.is_none()
+            && self.label.is_none()
+    }
+
+    /// Canonical checkout location key for same-repository contention grouping.
+    pub fn location_key(&self) -> Option<&str> {
+        self.repo_root
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.cwd.as_deref().filter(|s| !s.is_empty()))
+    }
+}
+
+/// Typed per-waiter explanation for why a specific queued request cannot start yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueBlockReason {
+    SlotsFull,
+    PrimaryFullBackfillDisallowed,
+    PressureHold,
+    Warmup,
+    SupervisorCap,
+    ClassPaused,
+}
+
+impl fmt::Display for QueueBlockReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SlotsFull => write!(f, "slots_full"),
+            Self::PrimaryFullBackfillDisallowed => write!(f, "primary_full_backfill_disallowed"),
+            Self::PressureHold => write!(f, "pressure_hold"),
+            Self::Warmup => write!(f, "warmup"),
+            Self::SupervisorCap => write!(f, "supervisor_cap"),
+            Self::ClassPaused => write!(f, "class_paused"),
+        }
+    }
+}
+
+/// Raw local process-tree CPU and RSS reading for one active holder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessTreeMetrics {
+    pub sample_ts_ms: u64,
+    pub total_cpu_ns: u64,
+    pub rss_bytes: u64,
+    pub process_count: usize,
+}
+
+/// Pure stall classification for an active slot holder.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum HolderStallState {
+    #[default]
+    Active,
+    IdleLocal {
+        idle_for_ms: u64,
+    },
+    Stalled {
+        idle_for_ms: u64,
+        same_repo_waiters: usize,
+    },
+    Opaque,
+}
+
+/// Lightweight live health telemetry tracked on each active holder.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HolderHealth {
+    #[serde(default)]
+    pub wait_ms: u64,
+    #[serde(default)]
+    pub worker_visibility: WorkerVisibility,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_idle_since_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rss_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_rss_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_count: Option<usize>,
+    #[serde(default)]
+    pub stall_state: HolderStallState,
+    #[serde(default)]
+    pub same_repo_waiters: usize,
+    #[serde(skip)]
+    pub last_cpu_sample: Option<(u64, u64)>,
+}
+
+/// Runtime policy for per-holder local-subtree health sampling and stall classification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HealthPolicyConfig {
+    pub sample_interval_ms: u64,
+    pub stall_cpu_threshold_pct: f64,
+    pub stall_after_ms: u64,
+    pub opaque_worker_tools: Vec<String>,
+}
+
+impl Default for HealthPolicyConfig {
+    fn default() -> Self {
+        Self {
+            sample_interval_ms: 5_000,
+            stall_cpu_threshold_pct: 2.0,
+            stall_after_ms: 300_000,
+            opaque_worker_tools: DEFAULT_OPAQUE_WORKER_TOOLS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        }
+    }
+}
+
 /// Policy configuration for the EWMA hysteresis controller and resource budgeter.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PolicyConfig {
     pub interactive_reserve: usize,
     pub budget: BudgetPolicyConfig,
@@ -746,6 +954,8 @@ pub struct PolicyConfig {
     pub starvation: StarvationConfig,
     pub priority: PriorityPolicyConfig,
     pub backfill: BackfillPolicyConfig,
+    #[serde(default)]
+    pub health: HealthPolicyConfig,
 }
 
 impl Default for PolicyConfig {
@@ -760,6 +970,7 @@ impl Default for PolicyConfig {
             starvation: StarvationConfig::default(),
             priority: PriorityPolicyConfig::default(),
             backfill: BackfillPolicyConfig::default(),
+            health: HealthPolicyConfig::default(),
         }
     }
 }
@@ -816,5 +1027,64 @@ mod tests {
         );
         let parsed: PriorityClass = serde_json::from_str("\"bulk\"").unwrap();
         assert_eq!(parsed, PriorityClass::Batch);
+    }
+
+    #[test]
+    fn resolve_repo_root_handles_git_dir_and_linked_worktree_file() {
+        let nested = Path::new("/work/repo/crates/app/src");
+        let found = resolve_repo_root_with(nested, |p| p == Path::new("/work/repo"));
+        assert_eq!(found, Some(PathBuf::from("/work/repo")));
+
+        let no_git = resolve_repo_root_with(nested, |_| false);
+        assert_eq!(no_git, None);
+
+        // Live filesystem check for both a `.git` directory and a linked-worktree `.git` file.
+        let tmp = tempfile::tempdir().unwrap();
+        let wt_root = tmp.path().join("linked-wt");
+        let sub = wt_root.join("a/b");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(
+            wt_root.join(".git"),
+            "gitdir: /tmp/main/.git/worktrees/wt\n",
+        )
+        .unwrap();
+        let found_wt = resolve_repo_root_with(&sub, |p| p.join(".git").exists());
+        assert_eq!(found_wt, Some(wt_root));
+
+        let normal_root = tmp.path().join("normal-repo");
+        let sub2 = normal_root.join("nested");
+        std::fs::create_dir_all(normal_root.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub2).unwrap();
+        let found_normal = resolve_repo_root_with(&sub2, |p| p.join(".git").exists());
+        assert_eq!(found_normal, Some(normal_root));
+    }
+
+    #[test]
+    fn classify_worker_visibility_marks_nix_docker_bazel_sccache_opaque() {
+        let cfg = HealthPolicyConfig::default();
+        for tool in [
+            "nix",
+            "/nix/var/nix/profiles/default/bin/nix",
+            "docker",
+            "bazel",
+            "sccache",
+        ] {
+            assert_eq!(
+                classify_worker_visibility(Some(tool), &cfg.opaque_worker_tools),
+                WorkerVisibility::OpaqueWorker,
+                "expected {tool} to be OpaqueWorker"
+            );
+        }
+        for tool in ["cargo", "rustc", "pytest", "/usr/bin/make"] {
+            assert_eq!(
+                classify_worker_visibility(Some(tool), &cfg.opaque_worker_tools),
+                WorkerVisibility::LocalSubtree,
+                "expected {tool} to be LocalSubtree"
+            );
+        }
+        assert_eq!(
+            classify_worker_visibility(None, &cfg.opaque_worker_tools),
+            WorkerVisibility::LocalSubtree
+        );
     }
 }

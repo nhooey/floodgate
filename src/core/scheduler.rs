@@ -1,13 +1,15 @@
 use super::budget::{AdmissionBlockReason, CapOverride, ResourceBudget};
 use super::idle_gate::{IdleAdmissionRequest, IdleDenialReason, evaluate_idle_admission};
 use super::types::{
-    PressureState, PriorityClass, PriorityPolicyConfig, QosTier, SlotRole, default_true,
+    DEFAULT_OPAQUE_WORKER_TOOLS, HealthPolicyConfig, HolderHealth, HolderStallState, JobProvenance,
+    PressureState, PriorityClass, PriorityPolicyConfig, ProcessTreeMetrics, QosTier,
+    QueueBlockReason, SlotRole, WorkerVisibility, classify_worker_visibility, default_true,
 };
 use crate::idle::IdleTelemetrySnapshot;
 use serde::{Deserialize, Serialize};
 
 /// An active heavy-command slot holder.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Holder {
     pub id: u64,
     pub pid: u32,
@@ -24,6 +26,10 @@ pub struct Holder {
     pub child_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fifo_path: Option<String>,
+    #[serde(default, skip_serializing_if = "JobProvenance::is_empty")]
+    pub provenance: JobProvenance,
+    #[serde(default)]
+    pub health: HolderHealth,
 }
 
 /// A queued command admission request ordered by priority class, task epoch, enqueue time, and ID.
@@ -39,6 +45,26 @@ pub struct QueuedRequest {
     pub task_epoch_ms: u64,
     #[serde(default = "default_true")]
     pub allow_backfill: bool,
+    #[serde(default, skip_serializing_if = "JobProvenance::is_empty")]
+    pub provenance: JobProvenance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<QueueBlockReason>,
+}
+
+impl Default for QueuedRequest {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            pid: 0,
+            command: String::new(),
+            enqueued_at_ms: 0,
+            priority_class: PriorityClass::default(),
+            task_epoch_ms: 0,
+            allow_backfill: true,
+            provenance: JobProvenance::default(),
+            blocked_by: None,
+        }
+    }
 }
 
 /// Compact snapshot of an active slot holder reported to queued clients.
@@ -52,6 +78,8 @@ pub struct HolderSummary {
     pub priority_class: PriorityClass,
     pub command: String,
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "JobProvenance::is_empty")]
+    pub provenance: JobProvenance,
 }
 
 /// Effective priority rank after applying configurable anti-starvation aging.
@@ -126,15 +154,139 @@ pub enum GateEvent {
         active_slots: usize,
         slot_limit: usize,
         reason: String,
+        blocked_by: QueueBlockReason,
         holders: Vec<HolderSummary>,
         estimated_wait_ms: Option<u64>,
     },
 }
 
+/// Compute the typed reason why a specific queued waiter cannot start under `budget`.
+pub fn compute_queue_block_reason(
+    req: &QueuedRequest,
+    budget: &ResourceBudget,
+    active_primary: usize,
+    active_total: usize,
+    class_paused: bool,
+) -> QueueBlockReason {
+    if class_paused {
+        return QueueBlockReason::ClassPaused;
+    }
+    match budget.admission_block_reason.as_ref() {
+        Some(AdmissionBlockReason::Warmup { .. }) => QueueBlockReason::Warmup,
+        Some(AdmissionBlockReason::PressureHold { .. }) => QueueBlockReason::PressureHold,
+        Some(AdmissionBlockReason::SupervisorHold) => QueueBlockReason::SupervisorCap,
+        None => {
+            if !req.allow_backfill
+                && active_primary >= budget.primary_slot_limit
+                && budget.backfill_slot_limit > 0
+                && active_total < budget.heavy_slot_limit
+            {
+                QueueBlockReason::PrimaryFullBackfillDisallowed
+            } else {
+                QueueBlockReason::SlotsFull
+            }
+        }
+    }
+}
+
+/// Pure update of a holder's live CPU/RSS health and stall classification from a new subtree sample.
+///
+/// Holders marked [`WorkerVisibility::OpaqueWorker`] (such as `nix`, `docker`, `bazel`, and
+/// `sccache`) keep advisory local metrics but never transition to CPU-idle stalled states because
+/// their real build work executes in external daemons outside the client PID subtree.
+pub fn update_holder_health(
+    prev: &HolderHealth,
+    sample: ProcessTreeMetrics,
+    policy: &HealthPolicyConfig,
+    same_repo_waiters: usize,
+) -> HolderHealth {
+    let mut next = prev.clone();
+    next.same_repo_waiters = same_repo_waiters;
+    next.rss_bytes = Some(sample.rss_bytes);
+    next.peak_rss_bytes = Some(
+        prev.peak_rss_bytes
+            .map_or(sample.rss_bytes, |peak| peak.max(sample.rss_bytes)),
+    );
+    next.process_count = Some(sample.process_count);
+
+    let (cpu_pct, counter_regressed) = match prev.last_cpu_sample {
+        Some((prev_ts_ms, prev_cpu_ns)) if sample.sample_ts_ms > prev_ts_ms => {
+            if let Some(delta_cpu_ns) = sample.total_cpu_ns.checked_sub(prev_cpu_ns) {
+                let delta_wall_ns =
+                    u128::from(sample.sample_ts_ms - prev_ts_ms).saturating_mul(1_000_000);
+                let pct = if delta_wall_ns == 0 {
+                    0.0
+                } else {
+                    (u128::from(delta_cpu_ns) as f64 / delta_wall_ns as f64) * 100.0
+                };
+                (Some(pct), false)
+            } else {
+                // Subtree cumulative CPU dropped when a busy child exited and was reaped.
+                (None, true)
+            }
+        }
+        _ => (prev.cpu_pct, false),
+    };
+
+    next.cpu_pct = cpu_pct;
+    next.last_cpu_sample = Some((sample.sample_ts_ms, sample.total_cpu_ns));
+
+    if next.worker_visibility == WorkerVisibility::OpaqueWorker {
+        next.cpu_idle_since_ms = None;
+        next.stall_state = HolderStallState::Opaque;
+        return next;
+    }
+
+    if counter_regressed {
+        next.cpu_idle_since_ms = None;
+        next.stall_state = HolderStallState::Active;
+        return next;
+    }
+
+    match cpu_pct {
+        Some(pct) if pct < policy.stall_cpu_threshold_pct => {
+            let idle_since = prev.cpu_idle_since_ms.unwrap_or(sample.sample_ts_ms);
+            let idle_for_ms = sample.sample_ts_ms.saturating_sub(idle_since);
+            next.cpu_idle_since_ms = Some(idle_since);
+            next.stall_state = if idle_for_ms >= policy.stall_after_ms {
+                HolderStallState::Stalled {
+                    idle_for_ms,
+                    same_repo_waiters,
+                }
+            } else {
+                HolderStallState::IdleLocal { idle_for_ms }
+            };
+        }
+        _ => {
+            next.cpu_idle_since_ms = None;
+            next.stall_state = HolderStallState::Active;
+        }
+    }
+
+    next
+}
+
+fn count_same_location_waiters(holder: &Holder, queue: &[QueuedRequest]) -> usize {
+    let Some(loc) = holder.provenance.location_key() else {
+        return 0;
+    };
+    queue
+        .iter()
+        .filter(|q| q.provenance.location_key() == Some(loc))
+        .count()
+}
+
+fn default_opaque_worker_tools() -> Vec<String> {
+    DEFAULT_OPAQUE_WORKER_TOOLS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
 const MAX_DURATION_SAMPLES: usize = 16;
 
 /// Immutable priority-queued admission state and single-flight idle-class lease.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct GateState {
     pub active_holders: Vec<Holder>,
     pub queue: Vec<QueuedRequest>,
@@ -203,6 +355,7 @@ impl GateState {
                 priority_class: h.priority_class,
                 command: h.command.clone(),
                 elapsed_ms: now_ms.saturating_sub(h.acquired_at_ms),
+                provenance: h.provenance.clone(),
             })
             .collect();
         summaries.sort_by_key(|s| (std::cmp::Reverse(s.elapsed_ms), s.id));
@@ -323,10 +476,24 @@ impl GateState {
         now_ms: u64,
         priority: &PriorityPolicyConfig,
     ) -> (Self, Vec<GateEvent>) {
+        let defaults = default_opaque_worker_tools();
+        self.enqueue_with_policy(req, budget, now_ms, priority, &defaults)
+    }
+
+    /// Pure transition: enqueue a new client request using explicit priority and opaque-worker rules.
+    pub fn enqueue_with_policy(
+        &self,
+        req: QueuedRequest,
+        budget: &ResourceBudget,
+        now_ms: u64,
+        priority: &PriorityPolicyConfig,
+        opaque_worker_tools: &[String],
+    ) -> (Self, Vec<GateEvent>) {
         let req_id = req.id;
         let mut next = self.clone();
         next.queue.push(req);
-        let (admitted_state, mut events) = next.drain_admissible(budget, now_ms, priority);
+        let (admitted_state, mut events) =
+            next.drain_admissible(budget, now_ms, priority, opaque_worker_tools);
 
         if let Some(pos) = admitted_state.queue.iter().position(|q| q.id == req_id) {
             let already_notified = events
@@ -334,6 +501,7 @@ impl GateState {
                 .any(|e| matches!(e, GateEvent::NotifyQueued { id, .. } if *id == req_id));
             if !already_notified {
                 let queued_req = &admitted_state.queue[pos];
+                let blocked_by = queued_req.blocked_by.unwrap_or(QueueBlockReason::SlotsFull);
                 events.push(GateEvent::NotifyQueued {
                     id: req_id,
                     position: pos + 1,
@@ -346,6 +514,7 @@ impl GateState {
                         budget.heavy_slot_limit,
                         budget.admission_block_reason.as_ref(),
                     ),
+                    blocked_by,
                     holders: admitted_state.holder_summaries(now_ms),
                     estimated_wait_ms: admitted_state.estimate_wait_ms(pos, budget, now_ms),
                 });
@@ -376,6 +545,15 @@ impl GateState {
         }
 
         let mut next = self.clone();
+        let visibility = classify_worker_visibility(
+            req.provenance.tool.as_deref(),
+            &default_opaque_worker_tools(),
+        );
+        let stall_state = if visibility == WorkerVisibility::OpaqueWorker {
+            HolderStallState::Opaque
+        } else {
+            HolderStallState::Active
+        };
         next.active_idle_holder = Some(Holder {
             id: req.id,
             pid: req.pid,
@@ -387,6 +565,13 @@ impl GateState {
             task_epoch_ms: req.task_epoch_ms,
             child_pid: None,
             fifo_path: None,
+            provenance: req.provenance,
+            health: HolderHealth {
+                wait_ms: 0,
+                worker_visibility: visibility,
+                stall_state,
+                ..HolderHealth::default()
+            },
         });
         let event = GateEvent::Grant {
             id: req.id,
@@ -418,6 +603,19 @@ impl GateState {
         now_ms: u64,
         priority: &PriorityPolicyConfig,
     ) -> (Self, Vec<GateEvent>) {
+        let defaults = default_opaque_worker_tools();
+        self.release_with_policy(id, budget, now_ms, priority, &defaults)
+    }
+
+    /// Pure transition: release a client using explicit priority and opaque-worker rules.
+    pub fn release_with_policy(
+        &self,
+        id: u64,
+        budget: &ResourceBudget,
+        now_ms: u64,
+        priority: &PriorityPolicyConfig,
+        opaque_worker_tools: &[String],
+    ) -> (Self, Vec<GateEvent>) {
         let mut next = self.clone();
         let removed_holder = if let Some(idx) = next.active_holders.iter().position(|h| h.id == id)
         {
@@ -448,7 +646,8 @@ impl GateState {
             return (next, Vec::new());
         }
 
-        let (admitted_state, mut events) = next.drain_admissible(budget, now_ms, priority);
+        let (admitted_state, mut events) =
+            next.drain_admissible(budget, now_ms, priority, opaque_worker_tools);
 
         if !admitted_state.queue.is_empty() {
             events.extend(admitted_state.queued_notifications(budget, now_ms));
@@ -486,7 +685,22 @@ impl GateState {
         now_ms: u64,
         priority: &PriorityPolicyConfig,
     ) -> (Self, Vec<GateEvent>) {
-        let (admitted_state, mut events) = self.clone().drain_admissible(budget, now_ms, priority);
+        let defaults = default_opaque_worker_tools();
+        self.on_budget_update_with_policy(prev_budget, budget, now_ms, priority, &defaults)
+    }
+
+    /// Pure transition: apply an updated resource budget using explicit priority and opaque-worker rules.
+    pub fn on_budget_update_with_policy(
+        &self,
+        prev_budget: Option<&ResourceBudget>,
+        budget: &ResourceBudget,
+        now_ms: u64,
+        priority: &PriorityPolicyConfig,
+        opaque_worker_tools: &[String],
+    ) -> (Self, Vec<GateEvent>) {
+        let (admitted_state, mut events) =
+            self.clone()
+                .drain_admissible(budget, now_ms, priority, opaque_worker_tools);
 
         let budget_changed = prev_budget.is_none_or(|prev| {
             prev.heavy_slot_limit != budget.heavy_slot_limit
@@ -505,6 +719,22 @@ impl GateState {
         }
 
         (admitted_state, events)
+    }
+
+    /// Pure transition: update live CPU/RSS health for one active holder.
+    pub fn update_holder_health(
+        &self,
+        id: u64,
+        sample: ProcessTreeMetrics,
+        policy: &HealthPolicyConfig,
+    ) -> Self {
+        let mut next = self.clone();
+        let queue_snapshot = next.queue.clone();
+        if let Some(holder) = next.active_holders.iter_mut().find(|h| h.id == id) {
+            let same_repo = count_same_location_waiters(holder, &queue_snapshot);
+            holder.health = update_holder_health(&holder.health, sample, policy, same_repo);
+        }
+        next
     }
 
     /// Pure transition: update dynamic cap overrides and re-evaluate admission.
@@ -537,6 +767,7 @@ impl GateState {
         budget: &ResourceBudget,
         now_ms: u64,
         priority: &PriorityPolicyConfig,
+        opaque_worker_tools: &[String],
     ) -> (Self, Vec<GateEvent>) {
         self.queue
             .sort_by_key(|req| queue_sort_key(req, now_ms, priority));
@@ -599,17 +830,32 @@ impl GateState {
             && !self.queue.is_empty()
         {
             let req = self.queue.remove(0);
+            let acquired_at_ms = now_ms.max(req.enqueued_at_ms);
+            let visibility =
+                classify_worker_visibility(req.provenance.tool.as_deref(), opaque_worker_tools);
+            let stall_state = if visibility == WorkerVisibility::OpaqueWorker {
+                HolderStallState::Opaque
+            } else {
+                HolderStallState::Active
+            };
             let holder = Holder {
                 id: req.id,
                 pid: req.pid,
                 command: req.command,
-                acquired_at_ms: now_ms.max(req.enqueued_at_ms),
+                acquired_at_ms,
                 qos: budget.recommended_qos,
                 role: SlotRole::Primary,
                 priority_class: req.priority_class,
                 task_epoch_ms: req.task_epoch_ms,
                 child_pid: None,
                 fifo_path: None,
+                provenance: req.provenance,
+                health: HolderHealth {
+                    wait_ms: acquired_at_ms.saturating_sub(req.enqueued_at_ms),
+                    worker_visibility: visibility,
+                    stall_state,
+                    ..HolderHealth::default()
+                },
             };
             self.active_holders.push(holder);
             active_primary += 1;
@@ -631,17 +877,32 @@ impl GateState {
                 break;
             };
             let req = self.queue.remove(idx);
+            let acquired_at_ms = now_ms.max(req.enqueued_at_ms);
+            let visibility =
+                classify_worker_visibility(req.provenance.tool.as_deref(), opaque_worker_tools);
+            let stall_state = if visibility == WorkerVisibility::OpaqueWorker {
+                HolderStallState::Opaque
+            } else {
+                HolderStallState::Active
+            };
             let holder = Holder {
                 id: req.id,
                 pid: req.pid,
                 command: req.command,
-                acquired_at_ms: now_ms.max(req.enqueued_at_ms),
+                acquired_at_ms,
                 qos: budget.backfill_qos,
                 role: SlotRole::Backfill,
                 priority_class: req.priority_class,
                 task_epoch_ms: req.task_epoch_ms,
                 child_pid: None,
                 fifo_path: None,
+                provenance: req.provenance,
+                health: HolderHealth {
+                    wait_ms: acquired_at_ms.saturating_sub(req.enqueued_at_ms),
+                    worker_visibility: visibility,
+                    stall_state,
+                    ..HolderHealth::default()
+                },
             };
             self.active_holders.push(holder);
             active_backfill += 1;
@@ -653,6 +914,29 @@ impl GateState {
                 slot_limit: budget.heavy_slot_limit,
                 fifo_tokens: budget.backfill_fifo_tokens,
             });
+        }
+
+        // 5. Stamp per-waiter QueueBlockReason and refresh same-repo contention counts.
+        let active_total = self.active_holders.len();
+        for req in &mut self.queue {
+            req.blocked_by = Some(compute_queue_block_reason(
+                req,
+                budget,
+                active_primary,
+                active_total,
+                false,
+            ));
+        }
+        let queue_snapshot = self.queue.clone();
+        for holder in &mut self.active_holders {
+            let same_repo = count_same_location_waiters(holder, &queue_snapshot);
+            holder.health.same_repo_waiters = same_repo;
+            if let HolderStallState::Stalled { idle_for_ms, .. } = holder.health.stall_state {
+                holder.health.stall_state = HolderStallState::Stalled {
+                    idle_for_ms,
+                    same_repo_waiters: same_repo,
+                };
+            }
         }
 
         (self, events)
@@ -677,6 +961,7 @@ impl GateState {
                 active_slots: self.active_holders.len(),
                 slot_limit: budget.heavy_slot_limit,
                 reason: reason.clone(),
+                blocked_by: req.blocked_by.unwrap_or(QueueBlockReason::SlotsFull),
                 holders: holders.clone(),
                 estimated_wait_ms: self.estimate_wait_ms(idx, budget, now_ms),
             })
@@ -755,6 +1040,7 @@ mod tests {
             priority_class: PriorityClass::Normal,
             task_epoch_ms: id * 100,
             allow_backfill: true,
+            ..QueuedRequest::default()
         };
 
         let (state, ev1) = state.enqueue(req(1), &nom_budget);
@@ -868,6 +1154,7 @@ mod tests {
             priority_class: PriorityClass::Idle,
             task_epoch_ms: 5000,
             allow_backfill: false,
+            ..QueuedRequest::default()
         };
         let (state, res1) =
             state.try_acquire_idle(req1, PressureState::Normal, &budget, &idle_snap, &idle_req);
@@ -894,6 +1181,7 @@ mod tests {
             priority_class: PriorityClass::Idle,
             task_epoch_ms: 5001,
             allow_backfill: false,
+            ..QueuedRequest::default()
         };
         let (state, res2) = state.try_acquire_idle(
             req2.clone(),
@@ -947,6 +1235,7 @@ mod tests {
             priority_class: class,
             task_epoch_ms: epoch,
             allow_backfill: true,
+            ..QueuedRequest::default()
         };
 
         // Occupy the single slot with id 1.
@@ -1062,6 +1351,7 @@ mod tests {
                 priority_class: PriorityClass::Normal,
                 task_epoch_ms: 1_000,
                 allow_backfill: true,
+                ..QueuedRequest::default()
             },
             &budget_one,
             1_000,
@@ -1077,6 +1367,7 @@ mod tests {
                 priority_class: PriorityClass::Batch,
                 task_epoch_ms: 1_000,
                 allow_backfill: true,
+                ..QueuedRequest::default()
             },
             &budget_one,
             1_000,
@@ -1092,6 +1383,7 @@ mod tests {
                 priority_class: PriorityClass::Normal,
                 task_epoch_ms: 61_000,
                 allow_backfill: true,
+                ..QueuedRequest::default()
             },
             &budget_one,
             61_000,
@@ -1167,7 +1459,7 @@ mod tests {
         assert_eq!(b.backfill_qos, QosTier::Default);
 
         // Opting into Background backfill QoS restricts backfill to E-cores (4 - 1 = 3 tokens).
-        let mut bg_cfg = cfg;
+        let mut bg_cfg = cfg.clone();
         bg_cfg.backfill.qos = QosTier::Background;
         let b_bg = compute_budget(&topo, &ctrl, &bg_cfg, &CapOverride::default(), 0, None);
         assert_eq!(b_bg.backfill_qos, QosTier::Background);
@@ -1215,6 +1507,7 @@ mod tests {
             priority_class: PriorityClass::Normal,
             task_epoch_ms: 1_000 + id,
             allow_backfill,
+            ..QueuedRequest::default()
         };
 
         // Job 1 takes primary slot.
@@ -1346,6 +1639,7 @@ mod tests {
                 priority_class: PriorityClass::Normal,
                 task_epoch_ms: 1_000,
                 allow_backfill: false,
+                ..QueuedRequest::default()
             },
             &budget_one,
             1_000,
@@ -1364,6 +1658,7 @@ mod tests {
                     priority_class: PriorityClass::Batch,
                     task_epoch_ms: 2_000 + i,
                     allow_backfill: false,
+                    ..QueuedRequest::default()
                 },
                 &budget_one,
                 2_000 + i,
@@ -1383,6 +1678,7 @@ mod tests {
                 priority_class: PriorityClass::Interactive,
                 task_epoch_ms: two_hours_later,
                 allow_backfill: false,
+                ..QueuedRequest::default()
             },
             &budget_one,
             two_hours_later,
@@ -1452,6 +1748,7 @@ mod tests {
                     priority_class: PriorityClass::Normal,
                     task_epoch_ms: start,
                     allow_backfill: false,
+                    ..QueuedRequest::default()
                 },
                 &budget_one,
                 start,
@@ -1473,6 +1770,7 @@ mod tests {
                 priority_class: PriorityClass::Normal,
                 task_epoch_ms: base,
                 allow_backfill: false,
+                ..QueuedRequest::default()
             },
             &budget_one,
             base,
@@ -1487,6 +1785,7 @@ mod tests {
                 priority_class: PriorityClass::Normal,
                 task_epoch_ms: base + 10_000,
                 allow_backfill: false,
+                ..QueuedRequest::default()
             },
             &budget_one,
             base + 10_000,
@@ -1511,6 +1810,7 @@ mod tests {
                 priority_class: PriorityClass::Normal,
                 task_epoch_ms: base + 10_000,
                 allow_backfill: false,
+                ..QueuedRequest::default()
             },
             &budget_one,
             base + 10_000,
@@ -1541,6 +1841,7 @@ mod tests {
             task_epoch_ms: 1_000,
             child_pid: Some(16_369),
             fifo_path: None,
+            ..Holder::default()
         });
         state.active_idle_holder = Some(Holder {
             id: 99,
@@ -1553,6 +1854,7 @@ mod tests {
             task_epoch_ms: 2_000,
             child_pid: Some(20_001),
             fifo_path: None,
+            ..Holder::default()
         });
 
         // Matches outer wrapper PID, direct child PID, and idle holder PID.
@@ -1576,5 +1878,267 @@ mod tests {
         // Unrelated ancestor chain or empty list returns None.
         assert_eq!(state.find_ancestor_holder(&[30_000, 500, 1]), None);
         assert_eq!(state.find_ancestor_holder(&[]), None);
+    }
+
+    #[test]
+    fn legacy_wire_json_without_provenance_or_health_deserializes() {
+        let legacy_holder = r#"{
+            "id": 7,
+            "pid": 1234,
+            "command": "cargo test",
+            "acquired_at_ms": 5000,
+            "qos": "default"
+        }"#;
+        let holder: Holder = serde_json::from_str(legacy_holder).unwrap();
+        assert_eq!(holder.id, 7);
+        assert!(holder.provenance.is_empty());
+        assert_eq!(holder.health.wait_ms, 0);
+        assert_eq!(
+            holder.health.worker_visibility,
+            WorkerVisibility::LocalSubtree
+        );
+        assert_eq!(holder.health.stall_state, HolderStallState::Active);
+
+        let legacy_queued = r#"{
+            "id": 8,
+            "pid": 2345,
+            "command": "nix build",
+            "enqueued_at_ms": 6000
+        }"#;
+        let req: QueuedRequest = serde_json::from_str(legacy_queued).unwrap();
+        assert_eq!(req.id, 8);
+        assert!(req.allow_backfill);
+        assert!(req.provenance.is_empty());
+        assert_eq!(req.blocked_by, None);
+    }
+
+    #[test]
+    fn queue_block_reason_reports_primary_full_backfill_disallowed() {
+        let budget = ResourceBudget {
+            heavy_slot_limit: 2,
+            primary_slot_limit: 1,
+            backfill_slot_limit: 1,
+            jobserver_token_target: 8,
+            primary_fifo_tokens: 6,
+            backfill_fifo_tokens: 1,
+            recommended_qos: QosTier::Default,
+            backfill_qos: QosTier::Background,
+            admission_block_reason: None,
+            backfill_block_reason: None,
+        };
+        let state = GateState::new();
+        let (state, _) = state.enqueue(
+            QueuedRequest {
+                id: 1,
+                pid: 100,
+                command: "cargo build".to_string(),
+                enqueued_at_ms: 1_000,
+                ..QueuedRequest::default()
+            },
+            &budget,
+        );
+        // Primary is occupied (1/1), backfill slot is open (0/1), but waiter disallows backfill.
+        let (state, events) = state.enqueue(
+            QueuedRequest {
+                id: 2,
+                pid: 101,
+                command: "nix flake check".to_string(),
+                enqueued_at_ms: 2_000,
+                allow_backfill: false,
+                ..QueuedRequest::default()
+            },
+            &budget,
+        );
+        assert_eq!(state.queue.len(), 1);
+        assert_eq!(
+            state.queue[0].blocked_by,
+            Some(QueueBlockReason::PrimaryFullBackfillDisallowed)
+        );
+        assert!(events.iter().any(|e| matches!(
+            e,
+            GateEvent::NotifyQueued {
+                id: 2,
+                blocked_by: QueueBlockReason::PrimaryFullBackfillDisallowed,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn update_holder_health_tracks_cpu_peak_rss_wrap_and_same_repo_stall() {
+        let policy = HealthPolicyConfig {
+            sample_interval_ms: 1_000,
+            stall_cpu_threshold_pct: 2.0,
+            stall_after_ms: 10_000,
+            ..HealthPolicyConfig::default()
+        };
+        let mut h = HolderHealth {
+            wait_ms: 1_500,
+            worker_visibility: WorkerVisibility::LocalSubtree,
+            ..HolderHealth::default()
+        };
+
+        // Initial baseline sample records RSS and baseline CPU counter.
+        h = update_holder_health(
+            &h,
+            ProcessTreeMetrics {
+                sample_ts_ms: 10_000,
+                total_cpu_ns: 1_000_000_000,
+                rss_bytes: 200 * 1024 * 1024,
+                process_count: 2,
+            },
+            &policy,
+            0,
+        );
+        assert_eq!(h.cpu_pct, None);
+        assert_eq!(h.peak_rss_bytes, Some(200 * 1024 * 1024));
+        assert_eq!(h.stall_state, HolderStallState::Active);
+
+        // Active 50% CPU over 2s (1s CPU time / 2s wall time) with higher RSS.
+        h = update_holder_health(
+            &h,
+            ProcessTreeMetrics {
+                sample_ts_ms: 12_000,
+                total_cpu_ns: 2_000_000_000,
+                rss_bytes: 350 * 1024 * 1024,
+                process_count: 4,
+            },
+            &policy,
+            1,
+        );
+        assert!((h.cpu_pct.unwrap() - 50.0).abs() < 1e-6);
+        assert_eq!(h.peak_rss_bytes, Some(350 * 1024 * 1024));
+        assert_eq!(h.cpu_idle_since_ms, None);
+        assert_eq!(h.stall_state, HolderStallState::Active);
+
+        // Counter regression (e.g. compiler child exited): peak RSS stays monotonic, never flagged idle.
+        h = update_holder_health(
+            &h,
+            ProcessTreeMetrics {
+                sample_ts_ms: 14_000,
+                total_cpu_ns: 500_000_000,
+                rss_bytes: 120 * 1024 * 1024,
+                process_count: 1,
+            },
+            &policy,
+            1,
+        );
+        assert_eq!(h.cpu_pct, None);
+        assert_eq!(h.rss_bytes, Some(120 * 1024 * 1024));
+        assert_eq!(h.peak_rss_bytes, Some(350 * 1024 * 1024));
+        assert_eq!(h.cpu_idle_since_ms, None);
+        assert_eq!(h.stall_state, HolderStallState::Active);
+
+        // Idle sample (0% CPU): enters IdleLocal and stamps cpu_idle_since_ms.
+        h = update_holder_health(
+            &h,
+            ProcessTreeMetrics {
+                sample_ts_ms: 20_000,
+                total_cpu_ns: 500_000_000,
+                rss_bytes: 120 * 1024 * 1024,
+                process_count: 1,
+            },
+            &policy,
+            2,
+        );
+        assert!((h.cpu_pct.unwrap() - 0.0).abs() < 1e-6);
+        assert_eq!(h.cpu_idle_since_ms, Some(20_000));
+        assert_eq!(
+            h.stall_state,
+            HolderStallState::IdleLocal { idle_for_ms: 0 }
+        );
+
+        // Still 0% CPU 10s later with 2 same-repo waiters -> Stalled!
+        h = update_holder_health(
+            &h,
+            ProcessTreeMetrics {
+                sample_ts_ms: 30_000,
+                total_cpu_ns: 500_000_000,
+                rss_bytes: 120 * 1024 * 1024,
+                process_count: 1,
+            },
+            &policy,
+            2,
+        );
+        assert_eq!(
+            h.stall_state,
+            HolderStallState::Stalled {
+                idle_for_ms: 10_000,
+                same_repo_waiters: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn opaque_worker_never_transitions_to_stalled_at_zero_cpu() {
+        let policy = HealthPolicyConfig {
+            sample_interval_ms: 1_000,
+            stall_cpu_threshold_pct: 2.0,
+            stall_after_ms: 1_000,
+            ..HealthPolicyConfig::default()
+        };
+        let budget = ResourceBudget {
+            heavy_slot_limit: 1,
+            primary_slot_limit: 1,
+            backfill_slot_limit: 0,
+            jobserver_token_target: 4,
+            primary_fifo_tokens: 4,
+            backfill_fifo_tokens: 1,
+            recommended_qos: QosTier::Default,
+            backfill_qos: QosTier::Background,
+            admission_block_reason: None,
+            backfill_block_reason: None,
+        };
+        let state = GateState::new();
+        let (state, _) = state.enqueue(
+            QueuedRequest {
+                id: 1,
+                pid: 500,
+                command: "nix flake check".to_string(),
+                enqueued_at_ms: 1_000,
+                provenance: JobProvenance {
+                    repo_root: Some("/work/floodgate".to_string()),
+                    tool: Some("nix".to_string()),
+                    subcommand: Some("flake check".to_string()),
+                    ..JobProvenance::default()
+                },
+                ..QueuedRequest::default()
+            },
+            &budget,
+        );
+        assert_eq!(
+            state.active_holders[0].health.worker_visibility,
+            WorkerVisibility::OpaqueWorker
+        );
+        assert_eq!(
+            state.active_holders[0].health.stall_state,
+            HolderStallState::Opaque
+        );
+
+        let state = state.update_holder_health(
+            1,
+            ProcessTreeMetrics {
+                sample_ts_ms: 5_000,
+                total_cpu_ns: 10_000,
+                rss_bytes: 50 * 1024 * 1024,
+                process_count: 1,
+            },
+            &policy,
+        );
+        let state = state.update_holder_health(
+            1,
+            ProcessTreeMetrics {
+                sample_ts_ms: 60_000,
+                total_cpu_ns: 10_000,
+                rss_bytes: 50 * 1024 * 1024,
+                process_count: 1,
+            },
+            &policy,
+        );
+        assert_eq!(state.active_holders[0].health.cpu_idle_since_ms, None);
+        assert_eq!(
+            state.active_holders[0].health.stall_state,
+            HolderStallState::Opaque
+        );
     }
 }

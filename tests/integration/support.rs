@@ -229,6 +229,7 @@ impl TestClient {
             task_epoch_ms,
             allow_backfill,
             ancestor_pids: Vec::new(),
+            provenance: floodgate::core::JobProvenance::default(),
         };
         let mut line = serde_json::to_string(&req).unwrap();
         line.push('\n');

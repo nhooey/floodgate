@@ -476,3 +476,110 @@ fn nested_command_with_stripped_env_bypasses_via_ancestor_pid_without_deadlockin
 
     handle.stop().unwrap();
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn provenance_and_live_holder_health_reported_in_status_json() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("sample-repo");
+    let sub_dir = repo_dir.join("crates/app");
+    fs::create_dir_all(&sub_dir).unwrap();
+    fs::write(repo_dir.join(".git"), "gitdir: /tmp/fake-git-dir\n").unwrap();
+
+    let telemetry = FakeTelemetry::nominal();
+    let mut policy = fast_test_policy(2);
+    policy.health.sample_interval_ms = 100;
+    policy.health.stall_cpu_threshold_pct = 5.0;
+    policy.health.stall_after_ms = 150;
+    let (paths, handle) =
+        start_test_daemon_with_policy(&tmp, telemetry, policy, Duration::from_millis(50));
+
+    let bin = env!("CARGO_BIN_EXE_floodgate");
+    let mut sleeper = Command::new(bin)
+        .current_dir(&sub_dir)
+        .env_remove("FLOODGATE_ACTIVE")
+        .env("FLOODGATE_LABEL", "supervisor-test-sleep")
+        .args([
+            "--socket",
+            paths.socket_path.to_str().unwrap(),
+            "run",
+            "--no-taskpolicy",
+            "--",
+            "/bin/sleep",
+            "10",
+        ])
+        .spawn()
+        .expect("spawn sleeping gated job");
+
+    let mut busy = Command::new(bin)
+        .current_dir(&sub_dir)
+        .env_remove("FLOODGATE_ACTIVE")
+        .env("FLOODGATE_LABEL", "supervisor-test-busy")
+        .args([
+            "--socket",
+            paths.socket_path.to_str().unwrap(),
+            "run",
+            "--no-taskpolicy",
+            "--",
+            "/bin/sh",
+            "-c",
+            "i=0; while :; do i=$((i + 1)); done",
+        ])
+        .spawn()
+        .expect("spawn cpu-busy gated job");
+
+    let snap = wait_for_status(&handle, &paths, |s| {
+        s.heavy_slots.holders.len() == 2
+            && s.heavy_slots.holders.iter().any(|h| {
+                h.provenance.label.as_deref() == Some("supervisor-test-sleep")
+                    && h.health.cpu_idle_since_ms.is_some()
+                    && h.health.rss_bytes.is_some_and(|r| r > 0)
+            })
+            && s.heavy_slots.holders.iter().any(|h| {
+                h.provenance.label.as_deref() == Some("supervisor-test-busy")
+                    && h.health.cpu_pct.is_some_and(|c| c > 5.0)
+                    && h.health.rss_bytes.is_some_and(|r| r > 0)
+            })
+    });
+
+    let expected_repo = fs::canonicalize(&repo_dir).unwrap();
+    let expected_cwd = fs::canonicalize(&sub_dir).unwrap();
+    for holder in &snap.heavy_slots.holders {
+        assert_eq!(
+            holder.provenance.repo_root.as_deref(),
+            Some(expected_repo.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            holder.provenance.cwd.as_deref(),
+            Some(expected_cwd.to_string_lossy().as_ref())
+        );
+        assert!(holder.provenance.tool.is_some());
+    }
+
+    let sleep_holder = snap
+        .heavy_slots
+        .holders
+        .iter()
+        .find(|h| h.provenance.label.as_deref() == Some("supervisor-test-sleep"))
+        .unwrap();
+    assert_eq!(sleep_holder.provenance.tool.as_deref(), Some("sleep"));
+    assert!(sleep_holder.health.cpu_pct.unwrap() < 5.0);
+    assert!(sleep_holder.health.cpu_idle_since_ms.is_some());
+
+    let busy_holder = snap
+        .heavy_slots
+        .holders
+        .iter()
+        .find(|h| h.provenance.label.as_deref() == Some("supervisor-test-busy"))
+        .unwrap();
+    assert_eq!(busy_holder.provenance.tool.as_deref(), Some("sh"));
+    assert!(busy_holder.health.cpu_pct.unwrap() > 5.0);
+    assert!(busy_holder.health.rss_bytes.unwrap() > 0);
+    assert_eq!(busy_holder.health.cpu_idle_since_ms, None);
+
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+    let _ = busy.kill();
+    let _ = busy.wait();
+    handle.stop().unwrap();
+}

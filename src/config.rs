@@ -1,9 +1,9 @@
 use crate::core::{
-    BackfillPolicyConfig, Band, BudgetPolicyConfig, DecompressBands, HysteresisConfig,
-    HysteresisDurations, LegacyStaticConfig, LegacyStaticThresholds, MemoryPolicyConfig,
-    PolicyConfig, PressureState, PriorityClass, PriorityPolicyConfig, QosTier, SamplingConfig,
-    StarvationConfig, StateBudgetPolicy, SwapHeadroomBands, SwapinBands, SwapoutBands,
-    ThermalPolicyConfig,
+    BackfillPolicyConfig, Band, BudgetPolicyConfig, DEFAULT_OPAQUE_WORKER_TOOLS, DecompressBands,
+    HealthPolicyConfig, HysteresisConfig, HysteresisDurations, LegacyStaticConfig,
+    LegacyStaticThresholds, MemoryPolicyConfig, PolicyConfig, PressureState, PriorityClass,
+    PriorityPolicyConfig, QosTier, SamplingConfig, StarvationConfig, StateBudgetPolicy,
+    SwapHeadroomBands, SwapinBands, SwapoutBands, ThermalPolicyConfig,
 };
 use cli_plugin_config::{LoadSpec, Loaded, NamedYaml};
 use serde::{Deserialize, Serialize};
@@ -831,6 +831,61 @@ impl Default for ShimToolConfig {
     }
 }
 
+fn default_opaque_worker_tools() -> Vec<String> {
+    DEFAULT_OPAQUE_WORKER_TOOLS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
+fn default_health_sample_interval() -> Duration {
+    Duration::from_secs(5)
+}
+
+fn default_stall_cpu_threshold_pct() -> f64 {
+    2.0
+}
+
+fn default_stall_after() -> Duration {
+    Duration::from_secs(300)
+}
+
+/// Configuration for per-holder local process-tree health sampling and stall classification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HealthSection {
+    #[serde(
+        with = "humantime_serde",
+        default = "default_health_sample_interval",
+        alias = "sample-interval"
+    )]
+    pub sample_interval: Duration,
+    #[serde(
+        default = "default_stall_cpu_threshold_pct",
+        alias = "stall-cpu-threshold-pct"
+    )]
+    pub stall_cpu_threshold_pct: f64,
+    #[serde(
+        with = "humantime_serde",
+        default = "default_stall_after",
+        alias = "stall-after"
+    )]
+    pub stall_after: Duration,
+    #[serde(default = "default_opaque_worker_tools", alias = "opaque-worker-tools")]
+    pub opaque_worker_tools: Vec<String>,
+}
+
+impl Default for HealthSection {
+    fn default() -> Self {
+        Self {
+            sample_interval: default_health_sample_interval(),
+            stall_cpu_threshold_pct: default_stall_cpu_threshold_pct(),
+            stall_after: default_stall_after(),
+            opaque_worker_tools: default_opaque_worker_tools(),
+        }
+    }
+}
+
 /// Top-level YAML configuration for `floodgate`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -855,6 +910,8 @@ pub struct Config {
     pub backfill: BackfillSection,
     pub starvation: StarvationSection,
     pub priority: PrioritySection,
+    #[serde(default)]
+    pub health: HealthSection,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shims: BTreeMap<String, ShimToolConfig>,
 }
@@ -874,6 +931,7 @@ impl Default for Config {
             backfill: BackfillSection::default(),
             starvation: StarvationSection::default(),
             priority: PrioritySection::default(),
+            health: HealthSection::default(),
             shims: BTreeMap::new(),
         }
     }
@@ -1035,6 +1093,7 @@ impl Config {
         validate_state_budget("budget.critical", self.budget.critical)?;
 
         validate_backfill(self.backfill)?;
+        validate_health(&self.health)?;
 
         if self.starvation.states.contains(&PressureState::Critical) {
             return Err(ConfigError::Validation(
@@ -1152,8 +1211,32 @@ impl Config {
                 min_swap_headroom_gib: self.backfill.min_swap_headroom_gib,
                 qos: self.backfill.qos,
             },
+            health: HealthPolicyConfig {
+                sample_interval_ms: self.health.sample_interval.as_millis() as u64,
+                stall_cpu_threshold_pct: self.health.stall_cpu_threshold_pct,
+                stall_after_ms: self.health.stall_after.as_millis() as u64,
+                opaque_worker_tools: self.health.opaque_worker_tools.clone(),
+            },
         }
     }
+}
+
+fn validate_health(health: &HealthSection) -> Result<(), ConfigError> {
+    if health.sample_interval < Duration::from_millis(100) {
+        return Err(ConfigError::Validation(
+            "health.sample_interval must be at least 100ms".to_string(),
+        ));
+    }
+    if !health.stall_cpu_threshold_pct.is_finite()
+        || health.stall_cpu_threshold_pct < 0.0
+        || health.stall_cpu_threshold_pct > 100.0
+    {
+        return Err(ConfigError::Validation(format!(
+            "health.stall_cpu_threshold_pct ({}) must be in [0.0, 100.0]",
+            health.stall_cpu_threshold_pct
+        )));
+    }
+    Ok(())
 }
 
 fn validate_upper_band(name: &str, band: BandSpec) -> Result<(), ConfigError> {

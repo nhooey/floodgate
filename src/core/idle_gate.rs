@@ -228,6 +228,7 @@ mod tests {
             task_epoch_ms: 1000,
             child_pid: None,
             fifo_path: None,
+            ..Holder::default()
         };
         assert_eq!(
             evaluate_idle_admission(

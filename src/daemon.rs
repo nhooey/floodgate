@@ -1,12 +1,15 @@
 use crate::core::{
-    CapOverride, ControllerState, GateEvent, GateState, IdleAdmissionRequest, PolicyConfig,
-    PriorityClass, QosTier, QueuedRequest, ResourceBudget, SlotRole, TelemetrySnapshot,
-    compute_budget, step,
+    CapOverride, ControllerState, GateEvent, GateState, IdleAdmissionRequest, JobProvenance,
+    PolicyConfig, PriorityClass, QosTier, QueuedRequest, ResourceBudget, SlotRole,
+    TelemetrySnapshot, compute_budget, step,
 };
 use crate::idle::{IdleTelemetry, IdleTelemetrySnapshot, NativeIdleTelemetry};
 use crate::jobserver::FifoJobserver;
 use crate::paths::{GatePaths, ensure_runtime_dir};
-use crate::process_tree::{NativeProcessTreeController, ProcessTreeController};
+use crate::process_tree::{
+    NativeProcessTreeController, NativeProcessTreeSampler, ProcessTreeController,
+    ProcessTreeSampler,
+};
 use crate::protocol::{
     ClientRequest, HeavySlotsStatus, IdleStatus, PressureStatus, STATUS_SCHEMA_VERSION,
     ServerMessage, StatusSnapshot,
@@ -33,6 +36,7 @@ enum DaemonCommand {
         task_epoch_ms: Option<u64>,
         allow_backfill: bool,
         ancestor_pids: Vec<u32>,
+        provenance: JobProvenance,
         reply: Sender<ServerMessage>,
     },
     ReportChildPid {
@@ -44,6 +48,7 @@ enum DaemonCommand {
         pid: u32,
         command: String,
         idle_req: IdleAdmissionRequest,
+        provenance: JobProvenance,
         reply: Sender<ServerMessage>,
     },
     Release {
@@ -153,6 +158,24 @@ pub fn spawn_daemon_with_controllers(
     idle_telemetry: Arc<dyn IdleTelemetry>,
     process_tree: Arc<dyn ProcessTreeController>,
 ) -> io::Result<DaemonHandle> {
+    spawn_daemon_with_samplers(
+        config,
+        telemetry,
+        idle_telemetry,
+        process_tree,
+        Arc::new(NativeProcessTreeSampler),
+    )
+}
+
+/// Start the daemon on a background thread with explicit telemetry, QoS controller, and
+/// process-tree health sampler (used by deterministic integration tests).
+pub fn spawn_daemon_with_samplers(
+    config: DaemonConfig,
+    telemetry: Arc<dyn TelemetrySource>,
+    idle_telemetry: Arc<dyn IdleTelemetry>,
+    process_tree: Arc<dyn ProcessTreeController>,
+    process_tree_sampler: Arc<dyn ProcessTreeSampler>,
+) -> io::Result<DaemonHandle> {
     let shutdown = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::sync_channel::<io::Result<()>>(1);
@@ -169,7 +192,14 @@ pub fn spawn_daemon_with_controllers(
     let join = thread::Builder::new()
         .name("floodgate-daemon".to_string())
         .spawn(move || {
-            run_daemon_inner(config, telemetry, idle_telemetry, process_tree, channels)
+            run_daemon_inner(
+                config,
+                telemetry,
+                idle_telemetry,
+                process_tree,
+                process_tree_sampler,
+                channels,
+            )
         })?;
 
     ready_rx
@@ -212,11 +242,13 @@ where
     }));
     let idle_telemetry: Arc<dyn IdleTelemetry> = Arc::new(NativeIdleTelemetry::new());
     let process_tree: Arc<dyn ProcessTreeController> = Arc::new(NativeProcessTreeController);
+    let process_tree_sampler: Arc<dyn ProcessTreeSampler> = Arc::new(NativeProcessTreeSampler);
     run_daemon_inner(
         config,
         telemetry,
         idle_telemetry,
         process_tree,
+        process_tree_sampler,
         DaemonChannels {
             shutdown,
             tx,
@@ -246,6 +278,7 @@ fn run_daemon_inner(
     telemetry: Arc<dyn TelemetrySource>,
     idle_telemetry: Arc<dyn IdleTelemetry>,
     process_tree: Arc<dyn ProcessTreeController>,
+    process_tree_sampler: Arc<dyn ProcessTreeSampler>,
     channels: DaemonChannels,
 ) -> io::Result<()> {
     let DaemonChannels {
@@ -376,6 +409,9 @@ fn run_daemon_inner(
 
     let mut clients: HashMap<u64, Sender<ServerMessage>> = HashMap::new();
     let mut slot_fifos: HashMap<u64, FifoJobserver> = HashMap::new();
+    let health_sample_interval =
+        Duration::from_millis(config.policy.health.sample_interval_ms.max(100));
+    let mut last_health_sample_at: Option<Instant> = None;
 
     while !shutdown.load(Ordering::SeqCst) {
         let cmd = match rx.recv_timeout(Duration::from_millis(100)) {
@@ -394,6 +430,7 @@ fn run_daemon_inner(
                 task_epoch_ms,
                 allow_backfill,
                 ancestor_pids,
+                provenance,
                 reply,
             } => {
                 if let Some(ancestor) = state.find_ancestor_holder(&ancestor_pids) {
@@ -415,6 +452,8 @@ fn run_daemon_inner(
                         priority_class,
                         task_epoch_ms: resolved_epoch,
                         allow_backfill,
+                        provenance,
+                        blocked_by: None,
                     };
                     let new_budget = compute_budget(
                         &topology,
@@ -424,11 +463,12 @@ fn run_daemon_inner(
                         state.active_holders.len(),
                         state.queue_head_wait_ms(enqueued_at_ms),
                     );
-                    let (next_state, events) = state.enqueue_with_priority(
+                    let (next_state, events) = state.enqueue_with_policy(
                         req,
                         &new_budget,
                         enqueued_at_ms,
                         &config.policy.priority,
+                        &config.policy.health.opaque_worker_tools,
                     );
                     state = next_state;
                     budget = new_budget;
@@ -454,6 +494,7 @@ fn run_daemon_inner(
                 pid,
                 command,
                 idle_req,
+                provenance,
                 reply,
             } => {
                 last_idle_sample = idle_telemetry.sample_idle();
@@ -466,6 +507,8 @@ fn run_daemon_inner(
                     priority_class: PriorityClass::Idle,
                     task_epoch_ms: ts_ms,
                     allow_backfill: false,
+                    provenance,
+                    blocked_by: None,
                 };
                 let new_budget = compute_budget(
                     &topology,
@@ -530,11 +573,12 @@ fn run_daemon_inner(
                     active_after,
                     state.queue_head_wait_ms(ts_ms),
                 );
-                let (next_state, events) = state.release_with_priority(
+                let (next_state, events) = state.release_with_policy(
                     client_id,
                     &new_budget,
                     ts_ms,
                     &config.policy.priority,
+                    &config.policy.health.opaque_worker_tools,
                 );
                 state = next_state;
                 budget = new_budget;
@@ -565,11 +609,12 @@ fn run_daemon_inner(
                     updated_state.active_holders.len(),
                     updated_state.queue_head_wait_ms(ts_ms),
                 );
-                let (next_state, events) = updated_state.on_budget_update_with_priority(
+                let (next_state, events) = updated_state.on_budget_update_with_policy(
                     Some(&prev_budget),
                     &new_budget,
                     ts_ms,
                     &config.policy.priority,
+                    &config.policy.health.opaque_worker_tools,
                 );
                 state = next_state;
                 budget = new_budget;
@@ -610,11 +655,12 @@ fn run_daemon_inner(
                     state.active_holders.len(),
                     state.queue_head_wait_ms(last_sample.timestamp_ms),
                 );
-                let (next_state, events) = state.on_budget_update_with_priority(
+                let (next_state, events) = state.on_budget_update_with_policy(
                     Some(&prev_budget),
                     &new_budget,
                     last_sample.timestamp_ms,
                     &config.policy.priority,
+                    &config.policy.health.opaque_worker_tools,
                 );
                 state = next_state;
                 budget = new_budget;
@@ -625,6 +671,33 @@ fn run_daemon_inner(
                         let root = holder.child_pid.unwrap_or(holder.pid);
                         let _ = process_tree.apply_background_qos(root);
                     }
+                }
+                if !state.active_holders.is_empty() {
+                    let now_inst = Instant::now();
+                    let due = last_health_sample_at
+                        .is_none_or(|prev| now_inst.duration_since(prev) >= health_sample_interval);
+                    if due {
+                        last_health_sample_at = Some(now_inst);
+                        let sample_ts = now_ms();
+                        let holder_roots: Vec<(u64, u32)> = state
+                            .active_holders
+                            .iter()
+                            .map(|h| (h.id, h.child_pid.unwrap_or(h.pid)))
+                            .collect();
+                        for (holder_id, root_pid) in holder_roots {
+                            if let Some(metrics) =
+                                process_tree_sampler.sample_tree(root_pid, sample_ts)
+                            {
+                                state = state.update_holder_health(
+                                    holder_id,
+                                    metrics,
+                                    &config.policy.health,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    last_health_sample_at = None;
                 }
                 let active_builds = telemetry.count_active_build_processes();
                 let _ = jobserver.check_and_recover_leaks(active_builds, Instant::now());
@@ -779,6 +852,7 @@ fn dispatch_events(
                 active_slots,
                 slot_limit,
                 reason,
+                blocked_by,
                 holders,
                 estimated_wait_ms,
             } => {
@@ -790,6 +864,7 @@ fn dispatch_events(
                         active_slots,
                         slot_limit,
                         reason,
+                        blocked_by: Some(blocked_by),
                         memory_pressure: telemetry.memory_pressure,
                         thermal_state: telemetry.thermal_state,
                         holders,
@@ -861,6 +936,7 @@ fn handle_client_connection(client_id: u64, stream: UnixStream, tx: Sender<Daemo
             min_human_idle_ms,
             require_ac,
             headless_is_idle,
+            provenance,
         } => {
             let (reply_tx, reply_rx) = mpsc::channel();
             if tx
@@ -873,6 +949,7 @@ fn handle_client_connection(client_id: u64, stream: UnixStream, tx: Sender<Daemo
                         require_ac,
                         headless_is_idle,
                     },
+                    provenance,
                     reply: reply_tx,
                 })
                 .is_err()
@@ -921,6 +998,7 @@ fn handle_client_connection(client_id: u64, stream: UnixStream, tx: Sender<Daemo
             task_epoch_ms,
             allow_backfill,
             ancestor_pids,
+            provenance,
         } => {
             let (reply_tx, reply_rx) = mpsc::channel();
             if tx
@@ -932,6 +1010,7 @@ fn handle_client_connection(client_id: u64, stream: UnixStream, tx: Sender<Daemo
                     task_epoch_ms,
                     allow_backfill,
                     ancestor_pids,
+                    provenance,
                     reply: reply_tx,
                 })
                 .is_err()

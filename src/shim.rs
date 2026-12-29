@@ -56,6 +56,97 @@ where
     Some((basename.to_string(), rest))
 }
 
+const CARGO_VALUE_FLAGS: &[(&str, usize)] = &[
+    ("-C", 1),
+    ("--manifest-path", 1),
+    ("--target-dir", 1),
+    ("--target", 1),
+    ("-p", 1),
+    ("--package", 1),
+    ("--config", 1),
+    ("--color", 1),
+    ("-Z", 1),
+];
+
+/// Two-word subcommand leaders whose second positional token identifies the concrete action
+/// (for example `nix flake check` or `cargo nextest run`).
+const COMPOUND_SUBCOMMAND_LEADERS: &[(&str, &[&str])] = &[
+    ("nix", &["flake", "store", "profile", "registry", "nar"]),
+    ("cargo", &["nextest", "llvm-cov", "hack", "deny"]),
+    ("git", &["worktree", "submodule", "stash", "remote"]),
+];
+
+/// Extract normalized `(tool, subcommand)` provenance fields from a command vector and optional
+/// `argv[0]` shim name.
+pub fn extract_tool_and_subcommand(
+    command: &[String],
+    arg0: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let raw_tool = arg0
+        .filter(|s| !s.is_empty())
+        .or_else(|| command.first().map(String::as_str));
+    let Some(raw_tool) = raw_tool else {
+        return (None, None);
+    };
+    let tool = Path::new(raw_tool)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(raw_tool)
+        .trim()
+        .to_string();
+    if tool.is_empty() {
+        return (None, None);
+    }
+
+    let args = command.get(1..).unwrap_or(&[]);
+    let value_flags: &[(&str, usize)] = match tool.as_str() {
+        "nix" => NIX_VALUE_FLAGS,
+        "nix-build" | "nix-shell" | "nix-instantiate" | "nix-env" => NIX_LEGACY_VALUE_FLAGS,
+        "cargo" => CARGO_VALUE_FLAGS,
+        _ => &[],
+    };
+
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() && positionals.len() < 2 {
+        let token = args[i].as_str();
+        if token == "--" {
+            break;
+        }
+        if positionals.is_empty() && token.starts_with('+') {
+            i += 1;
+            continue;
+        }
+        if let Some((_, arity)) = value_flags.iter().find(|(flag, _)| *flag == token) {
+            i += 1 + *arity;
+            continue;
+        }
+        if token.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        positionals.push(token);
+        i += 1;
+    }
+
+    let subcommand = match positionals.as_slice() {
+        [] => None,
+        [first] => Some((*first).to_string()),
+        [first, second, ..] => {
+            let is_compound = COMPOUND_SUBCOMMAND_LEADERS
+                .iter()
+                .any(|(t, leaders)| *t == tool && leaders.contains(first));
+            if is_compound {
+                Some(format!("{first} {second}"))
+            } else {
+                Some((*first).to_string())
+            }
+        }
+    };
+
+    (Some(tool), subcommand)
+}
+
 /// Data-driven built-in lightweight passthrough definition for a well-known tool.
 struct BuiltinToolPassthrough {
     tool: &'static str,
@@ -1293,6 +1384,51 @@ mod tests {
         assert_eq!(
             resolve_shim_priority_class(&ctx_agent, &custom_rule),
             PriorityClass::Interactive
+        );
+    }
+
+    #[test]
+    fn extract_tool_and_subcommand_parses_nix_and_cargo_flags() {
+        let nix_cmd: Vec<String> = [
+            "/nix/var/nix/profiles/default/bin/nix",
+            "--option",
+            "max-jobs",
+            "2",
+            "flake",
+            "check",
+            ".",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        assert_eq!(
+            extract_tool_and_subcommand(&nix_cmd, Some("nix")),
+            (Some("nix".to_string()), Some("flake check".to_string()))
+        );
+
+        let cargo_cmd: Vec<String> = [
+            "/usr/local/bin/cargo",
+            "+nightly",
+            "--manifest-path",
+            "Cargo.toml",
+            "nextest",
+            "run",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        assert_eq!(
+            extract_tool_and_subcommand(&cargo_cmd, None),
+            (Some("cargo".to_string()), Some("nextest run".to_string()))
+        );
+
+        let simple_cmd: Vec<String> = ["cargo", "test", "--all-targets"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert_eq!(
+            extract_tool_and_subcommand(&simple_cmd, None),
+            (Some("cargo".to_string()), Some("test".to_string()))
         );
     }
 }
