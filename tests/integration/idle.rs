@@ -1,4 +1,6 @@
-use crate::support::{FakeTelemetry, TestClient, fast_test_policy, test_paths, wait_for_status};
+use crate::support::{
+    FakeTelemetry, TestClient, fast_test_policy, floodgate_cmd, test_paths, wait_for_status,
+};
 use floodgate::client::{DaemonStatusRead, EX_TEMPFAIL, format_status};
 use floodgate::core::{PressureState, ThermalState};
 use floodgate::daemon::{DaemonConfig, spawn_daemon_with_idle_telemetry};
@@ -6,7 +8,7 @@ use floodgate::idle::{HumanIdleReading, MockIdleTelemetry, PowerSource};
 use floodgate::protocol::ServerMessage;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -28,9 +30,8 @@ fn idle_class_try_admits_and_denies_all_gates_with_single_flight() {
         spawn_daemon_with_idle_telemetry(config, telemetry.clone(), idle_telemetry.clone())
             .expect("daemon should start");
 
-    let bin = env!("CARGO_BIN_EXE_floodgate");
     let run_idle = |extra_args: &[&str], cmd: &[&str]| {
-        let mut c = Command::new(bin);
+        let mut c = floodgate_cmd();
         c.args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -146,7 +147,7 @@ fn idle_class_try_admits_and_denies_all_gates_with_single_flight() {
 
     // 7. Single-flight exclusive idle lock + SIGKILL immediate release.
     idle_telemetry.set_power_source(PowerSource::Ac);
-    let mut first_idle = Command::new(bin)
+    let mut first_idle = floodgate_cmd()
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -207,9 +208,8 @@ fn idle_class_try_admits_and_denies_all_gates_with_single_flight() {
 fn idle_class_try_fails_closed_when_daemon_offline() {
     let tmp = TempDir::new().unwrap();
     let missing_sock = tmp.path().join("missing.sock");
-    let bin = env!("CARGO_BIN_EXE_floodgate");
 
-    let out = Command::new(bin)
+    let out = floodgate_cmd()
         .args([
             "--socket",
             missing_sock.to_str().unwrap(),
@@ -230,7 +230,7 @@ fn idle_class_try_fails_closed_when_daemon_offline() {
     assert_eq!(out.status.code(), Some(EX_TEMPFAIL));
     assert!(out.stdout.is_empty());
 
-    let out_zero = Command::new(bin)
+    let out_zero = floodgate_cmd()
         .args([
             "--socket",
             missing_sock.to_str().unwrap(),

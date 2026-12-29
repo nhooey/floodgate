@@ -58,6 +58,7 @@ pub const KNOWN_EVENT_IDENTIFIERS: &[&str] = &[
     "normal_queued",
     "batch_queued",
     "blocked_by",
+    "exit_code",
     "peak_rss_bytes",
     "rss_bytes",
     "cpu_pct",
@@ -370,6 +371,7 @@ fn build_event_context(env: &Arc<Env>, event: &GateDomainEvent) -> Context<'stat
     ctx.add_variable_from_value("normal_queued", 0_i64);
     ctx.add_variable_from_value("batch_queued", 0_i64);
     ctx.add_variable_from_value("blocked_by", String::new());
+    ctx.add_variable_from_value("exit_code", -1_i64);
     ctx.add_variable_from_value("peak_rss_bytes", 0_i64);
     ctx.add_variable_from_value("rss_bytes", 0_i64);
     ctx.add_variable_from_value("cpu_pct", 0.0_f64);
@@ -437,6 +439,7 @@ fn build_event_context(env: &Arc<Env>, event: &GateDomainEvent) -> Context<'stat
             command,
             wait_ms,
             duration_ms,
+            exit_code,
             peak_rss_bytes,
             cpu_ms,
             provenance,
@@ -450,6 +453,7 @@ fn build_event_context(env: &Arc<Env>, event: &GateDomainEvent) -> Context<'stat
             ctx.add_variable_from_value("wait_ms", *wait_ms as i64);
             ctx.add_variable_from_value("duration", ms_to_cel_duration(*duration_ms));
             ctx.add_variable_from_value("duration_ms", *duration_ms as i64);
+            ctx.add_variable_from_value("exit_code", exit_code.map(i64::from).unwrap_or(-1_i64));
             ctx.add_variable_from_value("peak_rss_bytes", peak_rss_bytes.unwrap_or(0) as i64);
             let cpu_val = cpu_ms.unwrap_or(0);
             ctx.add_variable_from_value("cpu", ms_to_cel_duration(cpu_val));
@@ -604,6 +608,7 @@ fn probe_events() -> Vec<GateDomainEvent> {
             command: "cargo test".to_string(),
             wait_ms: 6_000,
             duration_ms: 200,
+            exit_code: Some(0),
             peak_rss_bytes: Some(1_000_000),
             cpu_ms: Some(100),
             provenance: prov.clone(),
@@ -724,9 +729,10 @@ mod tests {
         assert!(q_stall.matches(&stalled_6m));
         assert!(!q_stall.matches(&stalled_2m));
 
-        // Misclassified shim query using `duration` variable alongside `duration(...)` constructor!
+        // Misclassified shim query using `duration` variable alongside `duration(...)` constructor
+        // and `exit_code == 0` so fast-failing heavy builds do not false-alarm.
         let q_shim = CompiledEventQuery::compile(
-            Some(r#"kind == "slot.released" && duration < duration("500ms") && wait > duration("5s")"#),
+            Some(r#"kind == "slot.released" && exit_code == 0 && duration < duration("500ms") && wait > duration("5s")"#),
             0,
         )
         .expect("slot.released query should compile");
@@ -743,6 +749,7 @@ mod tests {
                 command: "nix eval .#foo".to_string(),
                 wait_ms: 8_000,
                 duration_ms: 120,
+                exit_code: Some(0),
                 peak_rss_bytes: None,
                 cpu_ms: None,
                 provenance: JobProvenance {
@@ -751,6 +758,38 @@ mod tests {
                     ..JobProvenance::default()
                 },
             },
+        };
+        let fast_failed_build = GateDomainEvent {
+            payload: GateEventPayload::SlotReleased {
+                slot_id: 5,
+                pid: 52,
+                role: SlotRole::Primary,
+                priority_class: PriorityClass::Normal,
+                command: "nix flake check".to_string(),
+                wait_ms: 8_000,
+                duration_ms: 104,
+                exit_code: Some(1),
+                peak_rss_bytes: None,
+                cpu_ms: None,
+                provenance: JobProvenance::default(),
+            },
+            ..fast_after_long_wait.clone()
+        };
+        let killed_without_exit_code = GateDomainEvent {
+            payload: GateEventPayload::SlotReleased {
+                slot_id: 6,
+                pid: 53,
+                role: SlotRole::Primary,
+                priority_class: PriorityClass::Normal,
+                command: "nix flake check".to_string(),
+                wait_ms: 8_000,
+                duration_ms: 104,
+                exit_code: None,
+                peak_rss_bytes: None,
+                cpu_ms: None,
+                provenance: JobProvenance::default(),
+            },
+            ..fast_after_long_wait.clone()
         };
         let slow_build = GateDomainEvent {
             payload: GateEventPayload::SlotReleased {
@@ -761,6 +800,7 @@ mod tests {
                 command: "cargo build".to_string(),
                 wait_ms: 8_000,
                 duration_ms: 12_000,
+                exit_code: Some(0),
                 peak_rss_bytes: None,
                 cpu_ms: None,
                 provenance: JobProvenance::default(),
@@ -768,6 +808,8 @@ mod tests {
             ..fast_after_long_wait.clone()
         };
         assert!(q_shim.matches(&fast_after_long_wait));
+        assert!(!q_shim.matches(&fast_failed_build));
+        assert!(!q_shim.matches(&killed_without_exit_code));
         assert!(!q_shim.matches(&slow_build));
         assert!(!q_shim.matches(&stalled_6m));
 

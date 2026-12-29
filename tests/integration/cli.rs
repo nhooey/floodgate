@@ -1,5 +1,6 @@
 use crate::support::{
-    FakeTelemetry, fast_test_policy, start_test_daemon_with_policy, test_paths, wait_for_status,
+    FakeTelemetry, fast_test_policy, floodgate_cmd, start_test_daemon_with_policy, test_paths,
+    wait_for_status,
 };
 use floodgate::client::{DaemonStatusRead, format_status, read_status};
 use floodgate::core::{QosTier, ThermalState};
@@ -27,8 +28,7 @@ fn cli_fallback_when_daemon_stopped_and_offline_status() {
     let json_text = format_status(&read, true).unwrap();
     assert!(json_text.contains("\"online\": false"));
 
-    let bin = env!("CARGO_BIN_EXE_floodgate");
-    let output = Command::new(bin)
+    let output = floodgate_cmd()
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),

@@ -1,4 +1,6 @@
-use crate::support::{FakeTelemetry, TestClient, fast_test_policy, test_paths, wait_for_status};
+use crate::support::{
+    FakeTelemetry, TestClient, fast_test_policy, floodgate_cmd, test_paths, wait_for_status,
+};
 use floodgate::core::{PressureState, PriorityClass, QosTier, SlotRole, ThermalState};
 use floodgate::daemon::{DaemonConfig, spawn_daemon, spawn_daemon_with_controllers};
 use floodgate::idle::{MockIdleTelemetry, PowerSource};
@@ -209,7 +211,7 @@ fn per_slot_fifos_backfill_hysteresis_and_live_promotion() {
 #[test]
 fn macos_live_backfill_promotion_sets_and_clears_darwin_bg() {
     use floodgate::process_tree::is_process_darwin_bg;
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let tmp = TempDir::new().unwrap();
     let telemetry = FakeTelemetry::nominal();
@@ -240,8 +242,7 @@ fn macos_live_backfill_promotion_sets_and_clears_darwin_bg() {
     ));
 
     // Spawn a real `floodgate run` child that lands in backfill slot.
-    let bin = env!("CARGO_BIN_EXE_floodgate");
-    let mut backfill_proc = Command::new(bin)
+    let mut backfill_proc = floodgate_cmd()
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),

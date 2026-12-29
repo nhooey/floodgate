@@ -1,6 +1,6 @@
 use crate::support::{
-    FakeTelemetry, GIB, PAGES_PER_MIB_16K, TestClient, fast_test_policy, start_test_daemon,
-    start_test_daemon_with_policy, test_paths, wait_for_status,
+    FakeTelemetry, GIB, PAGES_PER_MIB_16K, TestClient, fast_test_policy, floodgate_cmd,
+    start_test_daemon, start_test_daemon_with_policy, test_paths, wait_for_status,
 };
 use floodgate::client::{DaemonStatusRead, format_status, send_cap_update};
 use floodgate::core::{MemoryPressure, PolicyConfig, PressureState, QosTier, ThermalState};
@@ -333,8 +333,7 @@ fn sigkill_of_gated_process_releases_slot_immediately() {
     let telemetry = FakeTelemetry::nominal();
     let (paths, handle) = start_test_daemon(&tmp, telemetry, 1);
 
-    let bin = env!("CARGO_BIN_EXE_floodgate");
-    let mut child = Command::new(bin)
+    let mut child = floodgate_cmd()
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -382,7 +381,7 @@ fn nested_floodgate_run_passes_through_without_deadlocking() {
     let (paths, handle) = start_test_daemon(&tmp, tel, 1);
     let bin = env!("CARGO_BIN_EXE_floodgate");
 
-    let out = Command::new(bin)
+    let out = floodgate_cmd()
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),

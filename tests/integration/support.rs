@@ -287,3 +287,18 @@ pub fn wait_for_status(
         );
     }
 }
+
+/// Build a `Command` targeting the compiled `floodgate` binary with live shim gate variables
+/// stripped so integration tests remain hermetic even when `cargo test` runs under a host shim.
+pub fn floodgate_cmd() -> std::process::Command {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_floodgate"));
+    for var in [
+        "FLOODGATE_ACTIVE",
+        "FLOODGATE_SLOT_ID",
+        "FLOODGATE_ROLE",
+        "FLOODGATE_TASK_EPOCH_MS",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd
+}
