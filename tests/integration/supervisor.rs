@@ -1,6 +1,6 @@
 use crate::support::{
-    FakeTelemetry, NoopProcessTree, TestClient, fast_test_policy, start_test_daemon_with_policy,
-    test_paths, wait_for_status,
+    FakeTelemetry, TestClient, fast_test_policy, start_test_daemon_with_policy, test_paths,
+    wait_for_status,
 };
 use floodgate::core::{
     GateDomainEvent, GateEventPayload, HardwareTopology, JobProvenance, PolicyConfig,
@@ -93,11 +93,8 @@ async fn paused_time_ttl_expiry_restores_caps_and_clears_paused_classes() {
     let paths = test_paths(tmp.path());
 
     let mut policy = PolicyConfig::default();
-    policy.sampling.warmup_ms = 0;
-    policy.backfill.cpu_dwell_ms = 0;
+    policy.sampling.warmup = Duration::ZERO;
     policy.budget.normal.heavy_slots = 2;
-    policy.backfill.primary_slots = 2;
-    policy.backfill.backfill_slots = 0;
 
     let telemetry = AdvancingTelemetry::new(FakeTelemetry::nominal_snapshot(1_000), 1_000);
     let shutdown = CancellationToken::new();
@@ -113,7 +110,6 @@ async fn paused_time_ttl_expiry_restores_caps_and_clears_paused_classes() {
         },
         telemetry,
         Arc::new(MockIdleTelemetry::idle(0, PowerSource::Ac)),
-        Arc::new(NoopProcessTree),
         Arc::new(NoopSampler),
         AsyncDaemonOptions::for_test(shutdown.clone(), notify, ready_tx),
     ));
@@ -124,8 +120,6 @@ async fn paused_time_ttl_expiry_restores_caps_and_clears_paused_classes() {
         &paths.socket_path,
         &ClientRequest::SetOverride {
             heavy_slots: Some(1),
-            primary_slots: None,
-            backfill_slots: None,
             jobserver_tokens: None,
             pause_classes: vec![PriorityClass::Batch],
             ttl_ms: Some(30_000),
@@ -151,7 +145,6 @@ async fn paused_time_ttl_expiry_restores_caps_and_clears_paused_classes() {
         command: "nix build .#direnv".to_string(),
         priority_class: PriorityClass::Batch,
         task_epoch_ms: None,
-        allow_backfill: true,
         ancestor_pids: Vec::new(),
         provenance: JobProvenance::default(),
     };
@@ -178,7 +171,6 @@ async fn paused_time_ttl_expiry_restores_caps_and_clears_paused_classes() {
         command: "cargo test".to_string(),
         priority_class: PriorityClass::Interactive,
         task_epoch_ms: None,
-        allow_backfill: true,
         ancestor_pids: Vec::new(),
         provenance: JobProvenance::default(),
     };

@@ -8,7 +8,9 @@ use std::fs;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+const DEFAULT_LEAK_GRACE_MS: u64 = 3_000;
 
 /// GNU Make 4.4 FIFO jobserver (`--jobserver-auth=fifo:<path>`) with dynamic token sizing
 /// and dead-holder token recovery.
@@ -18,8 +20,8 @@ pub struct FifoJobserver {
     write_fd: OwnedFd,
     pool_size: usize,
     target: usize,
-    leak_observed_since: Option<Instant>,
-    leak_grace: Duration,
+    leak_observed_since_ms: Option<u64>,
+    leak_grace_ms: u64,
 }
 
 impl FifoJobserver {
@@ -57,20 +59,24 @@ impl FifoJobserver {
             write_fd,
             pool_size: 0,
             target,
-            leak_observed_since: None,
-            leak_grace: Duration::from_secs(3),
+            leak_observed_since_ms: None,
+            leak_grace_ms: DEFAULT_LEAK_GRACE_MS,
         };
         js.resize(target)?;
         Ok(js)
     }
 
     pub fn with_leak_grace(mut self, grace: Duration) -> Self {
-        self.leak_grace = grace;
+        self.leak_grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
         self
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn pool_size(&self) -> usize {
+        self.pool_size
     }
 
     /// Adjust the token pool toward `new_target` without ever blocking.
@@ -91,28 +97,57 @@ impl FifoJobserver {
         Ok(())
     }
 
-    /// Recover leaked tokens if no build processes are alive for at least `leak_grace`.
+    /// Recover leaked tokens if no build processes are alive for at least `leak_grace_ms`
+    /// on the injected monotonic millisecond clock.
     pub fn check_and_recover_leaks(
         &mut self,
         active_build_processes: usize,
-        now: Instant,
+        now_ms: u64,
     ) -> io::Result<usize> {
         let readable = self.readable_tokens();
+        self.recover_leaks_given_readable(readable, active_build_processes, now_ms)
+    }
+
+    /// Recover leaked tokens while invoking `count_active_builds` ONLY when
+    /// `readable_tokens() < pool_size`, avoiding OS process scans on idle ticks.
+    pub fn check_and_recover_leaks_with<F>(
+        &mut self,
+        now_ms: u64,
+        count_active_builds: F,
+    ) -> io::Result<usize>
+    where
+        F: FnOnce() -> usize,
+    {
+        let readable = self.readable_tokens();
+        if readable >= self.pool_size {
+            self.leak_observed_since_ms = None;
+            return Ok(0);
+        }
+        let active_build_processes = count_active_builds();
+        self.recover_leaks_given_readable(readable, active_build_processes, now_ms)
+    }
+
+    fn recover_leaks_given_readable(
+        &mut self,
+        readable: usize,
+        active_build_processes: usize,
+        now_ms: u64,
+    ) -> io::Result<usize> {
         let leaked = compute_leaked_tokens(self.pool_size, readable, active_build_processes);
 
         if leaked == 0 {
-            self.leak_observed_since = None;
+            self.leak_observed_since_ms = None;
             return Ok(0);
         }
 
-        match self.leak_observed_since {
+        match self.leak_observed_since_ms {
             None => {
-                self.leak_observed_since = Some(now);
+                self.leak_observed_since_ms = Some(now_ms);
                 Ok(0)
             }
-            Some(since) if now.duration_since(since) >= self.leak_grace => {
+            Some(since_ms) if now_ms.saturating_sub(since_ms) >= self.leak_grace_ms => {
                 let written = self.write_tokens(leaked)?;
-                self.leak_observed_since = None;
+                self.leak_observed_since_ms = None;
                 Ok(written)
             }
             Some(_) => Ok(0),
@@ -208,5 +243,78 @@ impl FifoJobserver {
 impl Drop for FifoJobserver {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn leak_check_skips_process_scan_when_all_tokens_readable_and_recovers_on_monotonic_clock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fifo_path = tmp.path().join("jobserver.fifo");
+        let mut js = FifoJobserver::create(fifo_path, 4)
+            .unwrap()
+            .with_leak_grace(Duration::from_millis(500));
+
+        assert_eq!(js.pool_size(), 4);
+        assert_eq!(js.readable_tokens(), 4);
+
+        let scan_calls = AtomicUsize::new(0);
+        let recovered = js
+            .check_and_recover_leaks_with(1_000, || {
+                scan_calls.fetch_add(1, Ordering::SeqCst);
+                0
+            })
+            .unwrap();
+        assert_eq!(recovered, 0);
+        assert_eq!(scan_calls.load(Ordering::SeqCst), 0);
+
+        // Drain 2 tokens to simulate a dead build worker leaking tokens.
+        assert_eq!(js.drain_tokens(2).unwrap(), 2);
+        assert_eq!(js.readable_tokens(), 2);
+
+        // First observation starts grace window at t=1_000.
+        let r1 = js
+            .check_and_recover_leaks_with(1_000, || {
+                scan_calls.fetch_add(1, Ordering::SeqCst);
+                0
+            })
+            .unwrap();
+        assert_eq!(r1, 0);
+        assert_eq!(scan_calls.load(Ordering::SeqCst), 1);
+
+        // Still inside 500ms grace at t=1_499.
+        let r2 = js
+            .check_and_recover_leaks_with(1_499, || {
+                scan_calls.fetch_add(1, Ordering::SeqCst);
+                0
+            })
+            .unwrap();
+        assert_eq!(r2, 0);
+        assert_eq!(scan_calls.load(Ordering::SeqCst), 2);
+
+        // Grace elapsed at t=1_500 -> 2 tokens replenished.
+        let r3 = js
+            .check_and_recover_leaks_with(1_500, || {
+                scan_calls.fetch_add(1, Ordering::SeqCst);
+                0
+            })
+            .unwrap();
+        assert_eq!(r3, 2);
+        assert_eq!(scan_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(js.readable_tokens(), 4);
+
+        // Back to full pool -> zero scans on subsequent idle checks.
+        let r4 = js
+            .check_and_recover_leaks_with(2_000, || {
+                scan_calls.fetch_add(1, Ordering::SeqCst);
+                0
+            })
+            .unwrap();
+        assert_eq!(r4, 0);
+        assert_eq!(scan_calls.load(Ordering::SeqCst), 3);
     }
 }

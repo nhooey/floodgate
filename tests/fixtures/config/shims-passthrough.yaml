@@ -1,8 +1,8 @@
-schema_version: 1
+schema-version: 1
 shims:
   faketool:
     subcommands:
       - build
       - [flake, check]
-    value_flags:
+    value-flags:
       --option: 2

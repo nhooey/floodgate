@@ -3,6 +3,7 @@ pub mod config;
 pub mod core;
 pub mod daemon;
 pub mod epoch;
+pub mod format;
 pub mod idle;
 pub mod jobserver;
 pub mod maintenance;

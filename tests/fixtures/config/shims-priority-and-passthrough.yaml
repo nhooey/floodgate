@@ -1,23 +1,20 @@
-schema_version: 1
-backfill:
-  qos: default
+schema-version: 1
 shims:
   nix:
     subcommands:
       - build
       - develop
       - [flake, check]
-    passthrough_subcommands:
+    passthrough-subcommands:
       - eval
       - [develop, --command]
-    passthrough_flags:
+    passthrough-flags:
       - --dry-run
-    class_rules:
+    class-rules:
       - class: bulk
-        args_contain: ["/.direnv/", ".direnv/"]
+        args-contain: ["/.direnv/", ".direnv/"]
       - class: interactive
         subcommands:
           - [flake, check]
         tty: true
-    allow_backfill: false
-    inject_jobserver: false
+    inject-jobserver: false

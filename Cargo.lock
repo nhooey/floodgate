@@ -332,7 +332,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cli-plugin-config"
 version = "0.1.0"
-source = "git+https://github.com/nhooey/cli-plugins.git?rev=b8ffa636dbb56dbc5310b3fee96032c690c52a1d#b8ffa636dbb56dbc5310b3fee96032c690c52a1d"
+source = "git+https://github.com/nhooey/cli-plugins.git?rev=e0ca2487d45c30916c28254be503b7a57f0ac506#e0ca2487d45c30916c28254be503b7a57f0ac506"
 dependencies = [
  "etcetera",
  "figment",
@@ -443,6 +443,7 @@ dependencies = [
  "clap",
  "cli-plugin-config",
  "dispatch2",
+ "etcetera",
  "futures-util",
  "glob-match",
  "humantime",

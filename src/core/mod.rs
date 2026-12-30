@@ -31,15 +31,14 @@ pub use scheduler::{
     queue_sort_key, update_holder_health,
 };
 pub use types::{
-    BackfillBlockReason, BackfillPolicyConfig, Band, BudgetPolicyConfig, CpuTicks,
-    DEFAULT_OPAQUE_WORKER_TOOLS, DecompressBands, EventsPolicyConfig, HardwareTopology,
-    HealthPolicyConfig, HolderHealth, HolderStallState, HysteresisConfig, HysteresisDurations,
-    JobProvenance, LegacyStaticConfig, LegacyStaticThresholds, MemoryPolicyConfig, MemoryPressure,
-    PolicyConfig, PressureState, PriorityClass, PriorityPolicyConfig, ProcessTreeMetrics, QosTier,
-    QueueBlockReason, SamplingConfig, SlotRole, StarvationConfig, StateBudgetPolicy,
-    SupervisorPolicyConfig, SwapHeadroomBands, SwapinBands, SwapoutBands, TelemetrySnapshot,
-    ThermalPolicyConfig, ThermalState, WorkerVisibility, classify_worker_visibility,
-    compute_cpu_utilization, resolve_repo_root_with,
+    Band, BudgetPolicyConfig, CpuTicks, DecompressBands, EventsPolicyConfig, HardwareTopology,
+    HealthPolicyConfig, HolderHealth, HolderStallState, HumanIdleReading, HysteresisConfig,
+    HysteresisDurations, IdleTelemetrySnapshot, JobProvenance, KernelLevelConfig,
+    MemoryPolicyConfig, MemoryPressure, PolicyConfig, PowerSource, PressureState, PriorityClass,
+    PriorityPolicyConfig, ProcessTreeMetrics, QosTier, QueueBlockReason, SamplingConfig, SlotRole,
+    StarvationConfig, StateBudgetPolicy, SupervisorPolicyConfig, SwapHeadroomBands, SwapinBands,
+    SwapoutBands, TelemetrySnapshot, ThermalPolicyConfig, ThermalState, WorkerVisibility,
+    classify_worker_visibility, compute_cpu_utilization, resolve_repo_root_with,
 };
 
 #[cfg(test)]

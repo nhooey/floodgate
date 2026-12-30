@@ -1,55 +1,7 @@
-use serde::{Deserialize, Serialize};
-use std::fmt;
+pub use crate::core::{HumanIdleReading, IdleTelemetrySnapshot, PowerSource};
 use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
-
-/// Observed human-idle state from the host OS.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum HumanIdleReading {
-    /// Host reports `duration_ms` milliseconds since the last human input event.
-    Idle { duration_ms: u64 },
-    /// No interactive/graphical/TTY user session is present (e.g. headless host).
-    NoSession,
-    /// Platform idle telemetry is unavailable or could not be queried.
-    Unavailable,
-}
-
-/// Host AC/battery power source state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PowerSource {
-    Ac,
-    Battery,
-    Unknown,
-}
-
-impl fmt::Display for PowerSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Ac => write!(f, "ac"),
-            Self::Battery => write!(f, "battery"),
-            Self::Unknown => write!(f, "unknown"),
-        }
-    }
-}
-
-/// Point-in-time snapshot of human-idle and power-source telemetry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IdleTelemetrySnapshot {
-    pub human_idle: HumanIdleReading,
-    pub power_source: PowerSource,
-}
-
-impl Default for IdleTelemetrySnapshot {
-    fn default() -> Self {
-        Self {
-            human_idle: HumanIdleReading::Unavailable,
-            power_source: PowerSource::Unknown,
-        }
-    }
-}
 
 /// Platform-abstracted human-idle and AC-power telemetry source.
 pub trait IdleTelemetry: Send + Sync {

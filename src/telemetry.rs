@@ -1,4 +1,4 @@
-use crate::config::DEFAULT_BUILD_PROCESS_NAMES;
+use crate::config::Config;
 use crate::core::{
     CpuTicks, HardwareTopology, MemoryPressure, TelemetrySnapshot, ThermalState,
     compute_cpu_utilization,
@@ -6,7 +6,7 @@ use crate::core::{
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Trait abstracting OS telemetry so tests can inject deterministic synthetic snapshots
 /// without making kernel calls.
@@ -31,9 +31,9 @@ pub fn now_ms() -> u64 {
 }
 
 fn default_build_process_set() -> HashSet<String> {
-    DEFAULT_BUILD_PROCESS_NAMES
-        .iter()
-        .map(|s| (*s).to_string())
+    Config::from_defaults()
+        .build_process_names
+        .into_iter()
         .collect()
 }
 
@@ -154,6 +154,8 @@ mod platform {
         pressure_level: Arc<AtomicU8>,
         prev_cpu_ticks: Mutex<Option<CpuTicks>>,
         build_process_names: HashSet<String>,
+        clock_base_ms: u64,
+        clock_origin: Instant,
         // Keeps the GCD queue and dispatch source alive for the daemon's lifetime.
         _pressure_watcher: Option<MemoryPressureWatcher>,
     }
@@ -250,8 +252,16 @@ mod platform {
                 pressure_level,
                 prev_cpu_ticks: Mutex::new(read_cpu_ticks()),
                 build_process_names: default_build_process_set(),
+                clock_base_ms: now_ms(),
+                clock_origin: Instant::now(),
                 _pressure_watcher: watcher,
             }
+        }
+
+        fn sample_timestamp_ms(&self) -> u64 {
+            let elapsed =
+                u64::try_from(self.clock_origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.clock_base_ms.saturating_add(elapsed)
         }
 
         pub fn with_build_process_names(mut self, names: Vec<String>) -> Self {
@@ -353,7 +363,7 @@ mod platform {
                 .unwrap_or(0);
 
             TelemetrySnapshot {
-                timestamp_ms: now_ms(),
+                timestamp_ms: self.sample_timestamp_ms(),
                 memory_pressure,
                 thermal_state,
                 compressor_bytes: vm.compressor_bytes,
@@ -620,6 +630,8 @@ mod platform {
         pressure_level: Arc<AtomicU8>,
         prev_cpu_ticks: Mutex<Option<CpuTicks>>,
         build_process_names: HashSet<String>,
+        clock_base_ms: u64,
+        clock_origin: Instant,
     }
 
     fn read_proc_stat_ticks() -> Option<CpuTicks> {
@@ -650,7 +662,15 @@ mod platform {
                 pressure_level: Arc::new(AtomicU8::new(0)),
                 prev_cpu_ticks: Mutex::new(read_proc_stat_ticks()),
                 build_process_names: default_build_process_set(),
+                clock_base_ms: now_ms(),
+                clock_origin: Instant::now(),
             }
+        }
+
+        fn sample_timestamp_ms(&self) -> u64 {
+            let elapsed =
+                u64::try_from(self.clock_origin.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.clock_base_ms.saturating_add(elapsed)
         }
 
         pub fn with_build_process_names(mut self, names: Vec<String>) -> Self {
@@ -685,7 +705,7 @@ mod platform {
             let cpu_utilization =
                 update_cpu_utilization(&self.prev_cpu_ticks, read_proc_stat_ticks());
             TelemetrySnapshot {
-                timestamp_ms: now_ms(),
+                timestamp_ms: self.sample_timestamp_ms(),
                 memory_pressure,
                 thermal_state: ThermalState::Nominal,
                 load_avg_1m: if count >= 1 { loads[0] } else { 0.0 },

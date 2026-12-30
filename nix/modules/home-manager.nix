@@ -32,12 +32,6 @@ in
       description = "Optional CLI override for maximum concurrent heavy-command slots in normal state.";
     };
 
-    interactivePcoreReserve = lib.mkOption {
-      type = lib.types.nullOr lib.types.ints.unsigned;
-      default = null;
-      description = "Optional CLI override for performance cores reserved for interactive responsiveness.";
-    };
-
     socketPath = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;

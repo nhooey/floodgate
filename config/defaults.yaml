@@ -1,0 +1,156 @@
+# Default configuration for floodgate.
+# Override individual keys in $XDG_CONFIG_HOME/floodgate/config.yaml
+# or with FLOODGATE__<SECTION>__<KEY>=<value> environment variables.
+
+schema-version: 1
+runtime-dir: null
+shim-dir: null
+
+# Process names recognized as potential GNU Make FIFO jobserver token holders.
+build-process-names:
+  - cargo
+  - rustc
+  - make
+  - gmake
+  - ninja
+  - cc1
+  - cc1plus
+  - clang
+  - clang++
+  - ld
+  - lld
+
+# Telemetry polling, EWMA rate window, and startup warmup.
+sampling:
+  tick: 1s
+  rate-window: 15s
+  warmup: 5s
+
+# Unified-memory pressure and VM paging hysteresis bands.
+memory:
+  kernel-level:
+    warning: elevated
+    critical: critical
+  swapin-mib-per-s:
+    elevated:
+      enter: 4.0
+      exit: 1.0
+    pressured:
+      enter: 32.0
+      exit: 8.0
+    critical:
+      enter: 128.0
+      exit: 32.0
+  swapout-mib-per-s:
+    elevated:
+      enter: 16.0
+      exit: 4.0
+    pressured:
+      enter: 96.0
+      exit: 24.0
+  swap-headroom-gib:
+    pressured:
+      enter: 16.0
+      exit: 24.0
+    critical:
+      enter: 6.0
+      exit: 10.0
+  decompress-mib-per-s: null
+
+# Apple Silicon thermal state to pressure tier mapping.
+thermal:
+  fair: elevated
+  serious: pressured
+  critical: critical
+
+# Dwell timers before escalating or relaxing pressure states.
+hysteresis:
+  escalate-after:
+    elevated: 3s
+    pressured: 5s
+    critical: 0s
+  relax-after:
+    elevated: 30s
+    pressured: 60s
+    critical: 30s
+
+# Per-pressure-state slot limits, FIFO jobserver budgets, and QoS tiers.
+budget:
+  interactive-reserve: 2
+  normal:
+    heavy-slots: 2
+    jobserver-fraction: 1.0
+    jobserver-tokens: null
+    qos: default
+  elevated:
+    heavy-slots: 1
+    jobserver-fraction: 0.5
+    jobserver-tokens: null
+    qos: utility
+  pressured:
+    heavy-slots: 0
+    jobserver-fraction: 0.34
+    jobserver-tokens: null
+    qos: background
+  critical:
+    heavy-slots: 0
+    jobserver-fraction: null
+    jobserver-tokens: 1
+    qos: background
+
+# Anti-starvation trickle admission under sustained non-critical pressure.
+starvation:
+  max-wait: 10m
+  trickle-slots: 1
+  states:
+    - pressured
+
+# Priority-queue ancestor stop list and anti-starvation aging policy.
+priority:
+  ancestor-stop-list:
+    - launchd
+    - systemd
+    - init
+    - login
+    - sshd
+    - tmux
+    - screen
+    - zsh
+    - bash
+    - fish
+    - sh
+    - dash
+  extra-ancestor-stop-list: []
+  aging-enabled: true
+  aging-interval: 10m
+  max-aging-promotions: 2
+
+# Per-holder local process-tree health sampling and stall detection.
+health:
+  sample-interval: 5s
+  stall-cpu-threshold-pct: 2.0
+  stall-after: 5m
+  opaque-worker-tools:
+    - nix
+    - nix-build
+    - nix-shell
+    - nix-instantiate
+    - docker
+    - podman
+    - bazel
+    - sccache
+
+# Event stream ring buffer, subscriber cap, and edge-triggered alert thresholds.
+events:
+  ring-capacity: 256
+  max-subscribers: 32
+  queue-wait-exceeded-after: 2m
+  queue-depth-threshold: 5
+
+# Supervisor TTL override lease defaults and maximum bounds.
+supervisor:
+  default-override-ttl: 15m
+  max-override-ttl: 1h
+
+# Per-tool multi-call shim definitions.
+shims: {}

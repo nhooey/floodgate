@@ -1,6 +1,5 @@
 use crate::client::{DaemonStatusRead, EX_TEMPFAIL, read_status};
-use crate::core::{IdleAdmissionRequest, evaluate_idle_admission};
-use crate::idle::IdleTelemetrySnapshot;
+use crate::core::{IdleAdmissionRequest, IdleTelemetrySnapshot, evaluate_idle_admission};
 use crate::paths::GatePaths;
 use cli_plugin_config::{LoadSpec, Loaded, NamedYaml};
 use nix::sys::signal::{Signal, kill};
@@ -250,7 +249,7 @@ impl MaintenanceConfig {
     }
 
     /// Resolve effective state directory (`state_dir` override, `$XDG_STATE_HOME/idle-maintenance`,
-    /// or `~/.local/state/idle-maintenance`).
+    /// or `~/.local/state/idle-maintenance`) via [`crate::paths::xdg_state_dir`].
     pub fn resolve_state_dir(&self, cli_override: Option<&Path>) -> PathBuf {
         if let Some(p) = cli_override {
             return p.to_path_buf();
@@ -258,20 +257,7 @@ impl MaintenanceConfig {
         if let Some(ref p) = self.state_dir {
             return p.clone();
         }
-        if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
-            if !xdg.is_empty() {
-                return PathBuf::from(xdg).join(MAINTENANCE_APP_NAME);
-            }
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            if !home.is_empty() {
-                return PathBuf::from(home)
-                    .join(".local")
-                    .join("state")
-                    .join(MAINTENANCE_APP_NAME);
-            }
-        }
-        PathBuf::from("/tmp").join(MAINTENANCE_APP_NAME)
+        crate::paths::xdg_state_dir(MAINTENANCE_APP_NAME)
     }
 
     /// Validate schema version, unique task IDs, commands, intervals, and thresholds.
@@ -481,6 +467,15 @@ pub fn read_stamp(state_dir: &Path, task_id: &str) -> Option<u64> {
     raw.trim().parse::<u64>().ok()
 }
 
+/// Load existing last-run epoch timestamps for every recurring task in `config` from `<state_dir>/stamps/`.
+pub fn load_stamps(state_dir: &Path, config: &MaintenanceConfig) -> BTreeMap<String, u64> {
+    config
+        .tasks
+        .iter()
+        .filter_map(|task| read_stamp(state_dir, &task.id).map(|ts| (task.id.clone(), ts)))
+        .collect()
+}
+
 pub fn write_stamp_atomic(state_dir: &Path, task_id: &str, epoch_secs: u64) -> io::Result<()> {
     let dir = stamps_dir(state_dir);
     fs::create_dir_all(&dir)?;
@@ -602,13 +597,15 @@ pub struct MaintenanceStatus {
     pub tickets: Vec<QueueTicketStatus>,
 }
 
-/// Pure evaluation of recurring task schedules and queued tickets.
+/// Pure evaluation of recurring task schedules and queued tickets from preloaded stamps and tickets.
 pub fn compute_status(
     config: &MaintenanceConfig,
     state_dir: &Path,
     free_disk_gib: Option<f64>,
     current_secs: u64,
-) -> Result<MaintenanceStatus, MaintenanceError> {
+    stamps: &BTreeMap<String, u64>,
+    tickets: &[LoadedTicket],
+) -> MaintenanceStatus {
     let mut sorted_tasks = config.tasks.clone();
     sorted_tasks.sort_by(|a, b| (a.priority, &a.id).cmp(&(b.priority, &b.id)));
 
@@ -634,7 +631,7 @@ pub fn compute_status(
         } else {
             task.min_interval
         };
-        let last_run_secs = read_stamp(state_dir, &task.id);
+        let last_run_secs = stamps.get(&task.id).copied();
         let (due, next_due_in_secs) = match last_run_secs {
             None => (true, 0),
             Some(last) => {
@@ -661,18 +658,18 @@ pub fn compute_status(
         });
     }
 
-    let tickets = load_queue_tickets(state_dir)?
-        .into_iter()
+    let ticket_statuses = tickets
+        .iter()
         .map(|lt| QueueTicketStatus {
-            id: lt.ticket.id,
+            id: lt.ticket.id.clone(),
             priority: lt.ticket.priority,
             created_at_secs: lt.ticket.created_at_secs,
-            command: lt.ticket.command,
-            path: lt.path,
+            command: lt.ticket.command.clone(),
+            path: lt.path.clone(),
         })
         .collect();
 
-    Ok(MaintenanceStatus {
+    MaintenanceStatus {
         schema_version: config.schema_version,
         now_secs: current_secs,
         state_dir: state_dir.to_path_buf(),
@@ -681,8 +678,8 @@ pub fn compute_status(
         low_disk_threshold_gib: config.low_disk_threshold_gib,
         low_disk_tier: any_low_disk,
         tasks: task_statuses,
-        tickets,
-    })
+        tickets: ticket_statuses,
+    }
 }
 
 /// Format `MaintenanceStatus` for human or `--json` output.
@@ -982,14 +979,23 @@ fn run_command_with_timeout(
     }
 }
 
-/// Build the ordered list of due recurring tasks and queued tickets.
+/// Pure planner building the ordered list of due recurring tasks and queued tickets
+/// from preloaded stamps and tickets without performing filesystem I/O.
 pub fn plan_due_work(
     config: &MaintenanceConfig,
-    state_dir: &Path,
     free_disk_gib: Option<f64>,
     current_secs: u64,
-) -> Result<Vec<PlannedWorkItem>, MaintenanceError> {
-    let status = compute_status(config, state_dir, free_disk_gib, current_secs)?;
+    stamps: &BTreeMap<String, u64>,
+    tickets: &[LoadedTicket],
+) -> Vec<PlannedWorkItem> {
+    let status = compute_status(
+        config,
+        Path::new(""),
+        free_disk_gib,
+        current_secs,
+        stamps,
+        tickets,
+    );
     let task_by_id: BTreeMap<&str, &RecurringTask> =
         config.tasks.iter().map(|t| (t.id.as_str(), t)).collect();
 
@@ -1012,16 +1018,16 @@ pub fn plan_due_work(
         }
     }
 
-    for lt in load_queue_tickets(state_dir)? {
+    for lt in tickets {
         items.push(PlannedWorkItem {
             kind: WorkItemKind::Ticket,
-            id: lt.ticket.id,
+            id: lt.ticket.id.clone(),
             priority: lt.ticket.priority,
             created_at_secs: lt.ticket.created_at_secs,
-            command: lt.ticket.command,
+            command: lt.ticket.command.clone(),
             timeout: lt.ticket.timeout,
-            working_dir: lt.ticket.working_dir,
-            ticket_path: Some(lt.path),
+            working_dir: lt.ticket.working_dir.clone(),
+            ticket_path: Some(lt.path.clone()),
         });
     }
 
@@ -1033,7 +1039,7 @@ pub fn plan_due_work(
             &b.ticket_path,
         ))
     });
-    Ok(items)
+    items
 }
 
 /// Drain due recurring tasks and queued tickets sequentially in priority order.
@@ -1047,7 +1053,9 @@ pub fn drain_due_work<E: IdleTaskExecutor>(
     dry_run: bool,
     executor: &mut E,
 ) -> Result<DrainReport, MaintenanceError> {
-    let items = plan_due_work(config, state_dir, free_disk_gib, current_secs)?;
+    let stamps = load_stamps(state_dir, config);
+    let tickets = load_queue_tickets(state_dir)?;
+    let items = plan_due_work(config, free_disk_gib, current_secs, &stamps, &tickets);
     let mut results = Vec::with_capacity(items.len());
     let mut halted_busy = false;
 
@@ -1236,36 +1244,43 @@ mod tests {
     fn priority_ordering_cooldown_stamps_and_low_disk_acceleration() {
         let dir = fixtures_dir();
         let cfg = MaintenanceConfig::load_file(&dir.join("valid-ir.yaml")).unwrap();
-        let state_tmp = TempDir::new().unwrap();
+        let virtual_state = Path::new("/virtual/state");
         let now = 1_700_100_000u64;
+        let empty_stamps = BTreeMap::new();
 
         // Fresh state: all 3 tasks due in ascending priority order (alpha=10, beta=20, gamma=30).
-        let status = compute_status(&cfg, state_tmp.path(), Some(120.0), now).unwrap();
+        let status = compute_status(&cfg, virtual_state, Some(120.0), now, &empty_stamps, &[]);
         assert!(!status.low_disk_tier);
         let ids: Vec<&str> = status.tasks.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(ids, vec!["alpha", "beta", "gamma"]);
         assert!(status.tasks.iter().all(|t| t.due));
 
-        // Stamp all tasks at `now - 3h` (10800s ago):
+        // Stamp all tasks at `now - 3h` (10800s ago) purely in memory:
         // - alpha: min_interval=24h, low_disk_interval=2h (threshold 50 GiB)
         // - beta: min_interval=6h, no low_disk_interval
         // - gamma: min_interval=48h, low_disk_interval=4h (task threshold 25 GiB)
-        for id in ["alpha", "beta", "gamma"] {
-            write_stamp_atomic(state_tmp.path(), id, now - 3 * 3600).unwrap();
-        }
+        let stamps: BTreeMap<String, u64> = ["alpha", "beta", "gamma"]
+            .into_iter()
+            .map(|id| (id.to_string(), now - 3 * 3600))
+            .collect();
 
         // At 120 GiB free (normal tier): none are due at 3h elapsed.
-        let normal = compute_status(&cfg, state_tmp.path(), Some(120.0), now).unwrap();
+        let normal = compute_status(&cfg, virtual_state, Some(120.0), now, &stamps, &[]);
         assert!(!normal.low_disk_tier);
         assert!(normal.tasks.iter().all(|t| !t.due));
+        assert!(plan_due_work(&cfg, Some(120.0), now, &stamps, &[]).is_empty());
 
         // At 30 GiB free (< 50 GiB global threshold, >= 25 GiB gamma threshold):
         // alpha accelerates to 2h -> due! beta (6h) and gamma (48h) still not due.
-        let low = compute_status(&cfg, state_tmp.path(), Some(30.0), now).unwrap();
+        let low = compute_status(&cfg, virtual_state, Some(30.0), now, &stamps, &[]);
         assert!(low.low_disk_tier);
         assert!(low.tasks[0].due && low.tasks[0].low_disk_active);
         assert!(!low.tasks[1].due && !low.tasks[1].low_disk_active);
         assert!(!low.tasks[2].due && !low.tasks[2].low_disk_active);
+
+        let planned = plan_due_work(&cfg, Some(30.0), now, &stamps, &[]);
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].id, "alpha");
     }
 
     #[test]

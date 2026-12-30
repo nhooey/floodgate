@@ -1,11 +1,8 @@
 use crate::client::{
-    DaemonStatusRead, ENV_ACTIVE, ENV_CLASS, ENV_TASK_EPOCH, RoleOverrides, RunOptions,
+    DaemonStatusRead, ENV_ACTIVE, ENV_CLASS, ENV_TASK_EPOCH, RunOptions, ShimOverrides,
     exit_code_from_i32, read_status, run_gated_command,
 };
-use crate::config::{
-    APP_NAME, Config, RoleArgsConfig, RoleEnvConfig, ShimClassRule, ShimToolConfig,
-    SubcommandPattern,
-};
+use crate::config::{APP_NAME, Config, ShimClassRule, ShimToolConfig, SubcommandPattern};
 use crate::core::PriorityClass;
 use crate::epoch::{collect_ancestors, matches_stop_list};
 use crate::paths::GatePaths;
@@ -659,25 +656,18 @@ pub fn substitute_slots(template: &str, slots: usize) -> String {
     template.replace("${SLOTS}", &slots.to_string())
 }
 
-/// Expand per-role environment overrides for `role`, substituting `${SLOTS}`.
-pub fn resolve_role_env(
-    env_by_role: &RoleEnvConfig,
-    role: &str,
+/// Expand per-tool environment overrides, substituting `${SLOTS}`.
+pub fn resolve_tool_env(
+    env: &BTreeMap<String, Option<String>>,
     slots: usize,
 ) -> Vec<(String, Option<String>)> {
-    let Some(map) = env_by_role.for_role(role) else {
-        return Vec::new();
-    };
-    map.iter()
+    env.iter()
         .map(|(k, v)| (k.clone(), v.as_ref().map(|t| substitute_slots(t, slots))))
         .collect()
 }
 
-/// Expand per-role extra arguments for `role`, substituting `${SLOTS}`.
-pub fn resolve_role_args(args_by_role: &RoleArgsConfig, role: &str, slots: usize) -> Vec<String> {
-    let Some(args) = args_by_role.for_role(role) else {
-        return Vec::new();
-    };
+/// Expand per-tool extra arguments, substituting `${SLOTS}`.
+pub fn resolve_tool_args(args: &[String], slots: usize) -> Vec<String> {
     args.iter().map(|t| substitute_slots(t, slots)).collect()
 }
 
@@ -777,7 +767,7 @@ pub fn compute_effective_slots(paths: &GatePaths, config: &Config) -> usize {
     let cpus = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1);
-    cpus.saturating_sub(config.budget.effective_interactive_reserve())
+    cpus.saturating_sub(config.budget.interactive_reserve)
         .max(1)
 }
 
@@ -857,10 +847,9 @@ pub fn run_shim(tool: &str, args: &[String], opts: ShimInvocationOptions<'_>) ->
         class,
         task_epoch_ms,
         ancestor_stop_list: config.priority.effective_ancestor_stop_list(),
-        allow_backfill: rule.allow_backfill,
-        role_overrides: Some(RoleOverrides {
-            env_by_role: rule.env_by_role.clone(),
-            args_by_role: rule.args_by_role.clone(),
+        shim_overrides: Some(ShimOverrides {
+            env: rule.env.clone(),
+            args: rule.args.clone(),
             slots,
             jobserver_fifo: rule.inject_jobserver.then_some(paths.jobserver_fifo),
         }),
@@ -1027,47 +1016,31 @@ mod tests {
     }
 
     #[test]
-    fn substitute_slots_and_role_resolvers_expand_templates() {
+    fn substitute_slots_and_tool_resolvers_expand_templates() {
         assert_eq!(substitute_slots("${SLOTS}", 8), "8");
         assert_eq!(
             substitute_slots("-j${SLOTS} --threads=${SLOTS}", 6),
             "-j6 --threads=6"
         );
 
-        let env_cfg = RoleEnvConfig {
-            primary: BTreeMap::from([
-                (
-                    "RUST_TEST_THREADS".to_string(),
-                    Some("${SLOTS}".to_string()),
-                ),
-                ("CARGO_BUILD_JOBS".to_string(), None),
-            ]),
-            backfill: BTreeMap::from([(
+        let env_cfg = BTreeMap::from([
+            (
                 "RUST_TEST_THREADS".to_string(),
                 Some("${SLOTS}".to_string()),
-            )]),
-            direct: BTreeMap::new(),
-        };
+            ),
+            ("CARGO_BUILD_JOBS".to_string(), None),
+        ]);
 
         assert_eq!(
-            resolve_role_env(&env_cfg, "primary", 10),
+            resolve_tool_env(&env_cfg, 10),
             vec![
                 ("CARGO_BUILD_JOBS".to_string(), None),
                 ("RUST_TEST_THREADS".to_string(), Some("10".to_string())),
             ]
         );
-        assert_eq!(
-            resolve_role_env(&env_cfg, "backfill", 4),
-            vec![("RUST_TEST_THREADS".to_string(), Some("4".to_string()))]
-        );
-        assert!(resolve_role_env(&env_cfg, "direct", 4).is_empty());
 
-        let args_cfg = RoleArgsConfig {
-            primary: vec!["-n".to_string(), "${SLOTS}".to_string()],
-            backfill: vec!["-n".to_string(), "${SLOTS}".to_string()],
-            direct: Vec::new(),
-        };
-        assert_eq!(resolve_role_args(&args_cfg, "primary", 8), vec!["-n", "8"]);
+        let args_cfg = vec!["-n".to_string(), "${SLOTS}".to_string()];
+        assert_eq!(resolve_tool_args(&args_cfg, 8), vec!["-n", "8"]);
     }
 
     #[test]

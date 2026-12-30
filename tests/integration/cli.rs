@@ -6,11 +6,13 @@ use floodgate::client::{DaemonStatusRead, format_status, read_status};
 use floodgate::core::{QosTier, ThermalState};
 use floodgate::daemon::{DaemonConfig, spawn_daemon};
 use floodgate::paths::GatePaths;
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::Pid;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
-use std::time::Duration;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 #[test]
@@ -55,29 +57,68 @@ fn cli_fallback_when_daemon_stopped_and_offline_status() {
 }
 
 #[test]
-fn cli_config_show_check_and_print_default() {
+fn cli_config_show_defaults_provenance_and_check() {
     let tmp = TempDir::new().unwrap();
-    let bin = env!("CARGO_BIN_EXE_floodgate");
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/config");
+    let empty_xdg = tmp.path().join("empty-xdg");
+    fs::create_dir_all(&empty_xdg).unwrap();
 
-    // 1. config print-default round-trips to Config::default().
-    let print_out = Command::new(bin)
-        .args(["config", "print-default"])
+    // 1. config show --defaults emits tracked config/defaults.yaml byte-for-byte.
+    let defaults_out = floodgate_cmd()
+        .env("XDG_CONFIG_HOME", &empty_xdg)
+        .args(["config", "show", "--defaults"])
         .output()
-        .expect("run config print-default");
+        .expect("run config show --defaults");
     assert!(
-        print_out.status.success(),
-        "print-default failed: {}",
-        String::from_utf8_lossy(&print_out.stderr)
+        defaults_out.status.success(),
+        "config show --defaults failed: {}",
+        String::from_utf8_lossy(&defaults_out.stderr)
     );
-    let default_yaml = String::from_utf8(print_out.stdout).unwrap();
+    let defaults_yaml = String::from_utf8(defaults_out.stdout).unwrap();
+    assert_eq!(defaults_yaml, include_str!("../../config/defaults.yaml"));
     let parsed_default =
-        floodgate::config::Config::from_yaml_str(&default_yaml).expect("valid default YAML");
+        floodgate::config::Config::from_yaml_str(&defaults_yaml).expect("valid default YAML");
     assert_eq!(parsed_default, floodgate::config::Config::default());
 
-    // 2. config check --config <valid> succeeds.
+    // 2. config check & config show succeed with no user config file, annotating `# defaults`.
+    let no_user_check = floodgate_cmd()
+        .env("XDG_CONFIG_HOME", &empty_xdg)
+        .args(["config", "check"])
+        .output()
+        .expect("run config check with no user file");
+    assert!(
+        no_user_check.status.success(),
+        "config check without user file failed: {}",
+        String::from_utf8_lossy(&no_user_check.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&no_user_check.stdout).trim(),
+        "config ok"
+    );
+
+    let no_user_show = floodgate_cmd()
+        .env("XDG_CONFIG_HOME", &empty_xdg)
+        .args(["config", "show"])
+        .output()
+        .expect("run config show with no user file");
+    assert!(
+        no_user_show.status.success(),
+        "config show without user file failed: {}",
+        String::from_utf8_lossy(&no_user_show.stderr)
+    );
+    let default_shown = String::from_utf8(no_user_show.stdout).unwrap();
+    assert!(
+        default_shown.contains("# defaults"),
+        "expected defaults provenance annotations:\n{default_shown}"
+    );
+    assert_eq!(
+        floodgate::config::Config::from_yaml_str(&default_shown).unwrap(),
+        floodgate::config::Config::default()
+    );
+
+    // 3. config check --config <valid> succeeds.
     let valid_path = fixtures.join("valid.yaml");
-    let check_ok = Command::new(bin)
+    let check_ok = floodgate_cmd()
         .args(["config", "check", "--config", valid_path.to_str().unwrap()])
         .output()
         .expect("run config check on valid file");
@@ -91,9 +132,9 @@ fn cli_config_show_check_and_print_default() {
         "config ok"
     );
 
-    // 3. config check --config <invalid> rejects unknown keys.
+    // 4. config check --config <invalid> rejects unknown keys.
     let invalid_path = fixtures.join("invalid-unknown-section.yaml");
-    let check_err = Command::new(bin)
+    let check_err = floodgate_cmd()
         .args([
             "config",
             "check",
@@ -104,8 +145,8 @@ fn cli_config_show_check_and_print_default() {
         .expect("run config check on invalid file");
     assert!(!check_err.status.success());
 
-    // 4. config show --config <valid> merges file + FLOODGATE__* env as lean YAML.
-    let show_out = Command::new(bin)
+    // 5. config show --config <valid> merges sparse file + FLOODGATE__* env with provenance.
+    let show_out = floodgate_cmd()
         .args(["config", "show", "--config", valid_path.to_str().unwrap()])
         .env("FLOODGATE__SAMPLING__TICK", "3s")
         .env("FLOODGATE__STARVATION__MAX_WAIT", "12m")
@@ -118,8 +159,16 @@ fn cli_config_show_check_and_print_default() {
     );
     let shown_yaml = String::from_utf8(show_out.stdout).unwrap();
     assert!(
-        !shown_yaml.contains("# "),
-        "config show should emit lean YAML without provenance comments: {shown_yaml}"
+        shown_yaml.contains("# defaults"),
+        "expected defaults provenance:\n{shown_yaml}"
+    );
+    assert!(
+        shown_yaml.contains("# user:"),
+        "expected user file provenance:\n{shown_yaml}"
+    );
+    assert!(
+        shown_yaml.contains("# env: FLOODGATE__SAMPLING__TICK"),
+        "expected env provenance:\n{shown_yaml}"
     );
     let parsed_shown =
         floodgate::config::Config::from_yaml_str(&shown_yaml).expect("valid shown YAML");
@@ -131,7 +180,7 @@ fn cli_config_show_check_and_print_default() {
         Duration::from_secs(12 * 60)
     );
 
-    // 5. config show without --config discovers $XDG_CONFIG_HOME/floodgate/config.yaml.
+    // 6. config show without --config discovers $XDG_CONFIG_HOME/floodgate/config.yaml.
     let xdg_dir = tmp.path().join("xdg");
     let xdg_app_dir = xdg_dir.join("floodgate");
     fs::create_dir_all(&xdg_app_dir).unwrap();
@@ -140,7 +189,7 @@ fn cli_config_show_check_and_print_default() {
         xdg_app_dir.join("config.yaml"),
     )
     .unwrap();
-    let xdg_show = Command::new(bin)
+    let xdg_show = floodgate_cmd()
         .args(["config", "show"])
         .env("XDG_CONFIG_HOME", &xdg_dir)
         .output()
@@ -150,10 +199,141 @@ fn cli_config_show_check_and_print_default() {
         "XDG config show failed: {}",
         String::from_utf8_lossy(&xdg_show.stderr)
     );
+    let xdg_yaml = String::from_utf8(xdg_show.stdout).unwrap();
+    assert!(
+        xdg_yaml.contains("# user:"),
+        "expected XDG user provenance:\n{xdg_yaml}"
+    );
     let parsed_xdg =
-        floodgate::config::Config::from_yaml_str(&String::from_utf8(xdg_show.stdout).unwrap())
-            .expect("valid XDG shown YAML");
+        floodgate::config::Config::from_yaml_str(&xdg_yaml).expect("valid XDG shown YAML");
     assert_eq!(parsed_xdg.sampling.warmup, Duration::from_secs(9));
+}
+
+#[test]
+fn xdg_runtime_path_precedence_respects_floodgate_runtime_dir_xdg_runtime_and_state() {
+    let tmp = TempDir::new().unwrap();
+    let empty_cfg = tmp.path().join("cfg");
+    let xdg_state = tmp.path().join("xdg-state");
+    let xdg_runtime = tmp.path().join("xdg-runtime");
+    let fg_runtime = tmp.path().join("fg-runtime");
+    fs::create_dir_all(&empty_cfg).unwrap();
+
+    let wait_file = |path: &Path| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !path.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // 1. Lowest precedence: XDG_STATE_HOME when FLOODGATE_RUNTIME_DIR and XDG_RUNTIME_DIR are unset.
+    let mut d_state = floodgate_cmd()
+        .env("XDG_CONFIG_HOME", &empty_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env_remove("XDG_RUNTIME_DIR")
+        .args(["daemon", "--tick-ms", "200"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon with XDG_STATE_HOME");
+    let state_status = xdg_state.join("floodgate/status.json");
+    wait_file(&state_status);
+    let st_out = floodgate_cmd()
+        .env("XDG_CONFIG_HOME", &empty_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env_remove("XDG_RUNTIME_DIR")
+        .args(["status", "--json"])
+        .output()
+        .expect("status with XDG_STATE_HOME");
+    assert!(st_out.status.success());
+    let st_json: serde_json::Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(st_json["online"], true);
+    assert_eq!(
+        st_json["status"]["socket_path"],
+        xdg_state
+            .join("floodgate/daemon.sock")
+            .to_string_lossy()
+            .as_ref()
+    );
+    kill(Pid::from_raw(d_state.id() as i32), Signal::SIGTERM).unwrap();
+    let _ = d_state.wait();
+
+    // 2. Middle precedence: XDG_RUNTIME_DIR overrides XDG_STATE_HOME for socket & FIFO.
+    let mut d_xdg_rt = floodgate_cmd()
+        .env("XDG_CONFIG_HOME", &empty_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_RUNTIME_DIR", &xdg_runtime)
+        .args(["daemon", "--tick-ms", "200"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon with XDG_RUNTIME_DIR");
+    wait_file(&xdg_runtime.join("floodgate/daemon.sock"));
+    wait_file(&state_status);
+    let rt_out = floodgate_cmd()
+        .env("XDG_CONFIG_HOME", &empty_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_RUNTIME_DIR", &xdg_runtime)
+        .args(["status", "--json"])
+        .output()
+        .expect("status with XDG_RUNTIME_DIR");
+    assert!(rt_out.status.success());
+    let rt_json: serde_json::Value = serde_json::from_slice(&rt_out.stdout).unwrap();
+    assert_eq!(rt_json["online"], true);
+    assert_eq!(
+        rt_json["status"]["socket_path"],
+        xdg_runtime
+            .join("floodgate/daemon.sock")
+            .to_string_lossy()
+            .as_ref()
+    );
+    assert_eq!(
+        rt_json["status"]["jobserver_fifo_path"],
+        xdg_runtime
+            .join("floodgate/jobserver.fifo")
+            .to_string_lossy()
+            .as_ref()
+    );
+    kill(Pid::from_raw(d_xdg_rt.id() as i32), Signal::SIGTERM).unwrap();
+    let _ = d_xdg_rt.wait();
+
+    // 3. Highest precedence: FLOODGATE_RUNTIME_DIR overrides both XDG_RUNTIME_DIR and XDG_STATE_HOME.
+    let mut d_fg_rt = floodgate_cmd()
+        .env("XDG_CONFIG_HOME", &empty_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_RUNTIME_DIR", &xdg_runtime)
+        .env("FLOODGATE_RUNTIME_DIR", &fg_runtime)
+        .args(["daemon", "--tick-ms", "200"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn daemon with FLOODGATE_RUNTIME_DIR");
+    wait_file(&fg_runtime.join("status.json"));
+    let fg_out = floodgate_cmd()
+        .env("XDG_CONFIG_HOME", &empty_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_RUNTIME_DIR", &xdg_runtime)
+        .env("FLOODGATE_RUNTIME_DIR", &fg_runtime)
+        .args(["status", "--json"])
+        .output()
+        .expect("status with FLOODGATE_RUNTIME_DIR");
+    assert!(fg_out.status.success());
+    let fg_json: serde_json::Value = serde_json::from_slice(&fg_out.stdout).unwrap();
+    assert_eq!(fg_json["online"], true);
+    assert_eq!(
+        fg_json["status"]["socket_path"],
+        fg_runtime.join("daemon.sock").to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        fg_json["status"]["jobserver_fifo_path"],
+        fg_runtime.join("jobserver.fifo").to_string_lossy().as_ref()
+    );
+    kill(Pid::from_raw(d_fg_rt.id() as i32), Signal::SIGTERM).unwrap();
+    let _ = d_fg_rt.wait();
 }
 
 #[test]
@@ -177,12 +357,9 @@ fn custom_runtime_dir_env_wires_status_and_creates_0700_dir() {
     let mode = fs::metadata(&rt_dir).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o700, "runtime_dir should be 0700");
 
-    let bin = env!("CARGO_BIN_EXE_floodgate");
-    let out = Command::new(bin)
+    let out = floodgate_cmd()
+        .env("XDG_CONFIG_HOME", tmp.path().join("empty-cfg"))
         .env("FLOODGATE_RUNTIME_DIR", &rt_dir)
-        .env_remove("FLOODGATE_SOCKET")
-        .env_remove("FLOODGATE_STATUS_FILE")
-        .env_remove("FLOODGATE_JOBSERVER_FIFO")
         .args(["status", "--json"])
         .output()
         .expect("run status with FLOODGATE_RUNTIME_DIR");
@@ -248,11 +425,9 @@ fn taskpolicy_background_eperm_falls_back_gracefully() {
     fs::set_permissions(&mock_tp_deny_all, fs::Permissions::from_mode(0o755)).unwrap();
 
     // Under Normal pressure (`QosTier::Default`), taskpolicy is not invoked at all (no warnings).
-    let bin = env!("CARGO_BIN_EXE_floodgate");
-    let out_normal = Command::new(bin)
+    let out_normal = floodgate_cmd()
+        .env("XDG_CONFIG_HOME", tmp.path().join("empty-cfg"))
         .env("FLOODGATE_TASKPOLICY_BIN", &mock_tp_deny_all)
-        .env_remove("FLOODGATE_ACTIVE")
-        .env_remove("FLOODGATE_NO_TASKPOLICY")
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -290,10 +465,9 @@ fn taskpolicy_background_eperm_falls_back_gracefully() {
     .unwrap();
     fs::set_permissions(&mock_tp_utility, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let out = Command::new(bin)
+    let out = floodgate_cmd()
+        .env("XDG_CONFIG_HOME", tmp.path().join("empty-cfg"))
         .env("FLOODGATE_TASKPOLICY_BIN", &mock_tp_utility)
-        .env_remove("FLOODGATE_ACTIVE")
-        .env_remove("FLOODGATE_NO_TASKPOLICY")
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -317,10 +491,9 @@ fn taskpolicy_background_eperm_falls_back_gracefully() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let out_direct = Command::new(bin)
+    let out_direct = floodgate_cmd()
+        .env("XDG_CONFIG_HOME", tmp.path().join("empty-cfg"))
         .env("FLOODGATE_TASKPOLICY_BIN", &mock_tp_deny_all)
-        .env_remove("FLOODGATE_ACTIVE")
-        .env_remove("FLOODGATE_NO_TASKPOLICY")
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),

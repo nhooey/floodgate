@@ -1,16 +1,11 @@
 use crate::core::{
-    GateDomainEvent, HardwareTopology, Holder, HolderSummary, JobProvenance, MemoryPressure,
-    PolicyOverrideSet, PressureSignals, PressureState, PriorityClass, QosTier, QueueBlockReason,
-    QueuedRequest, SlotRole, TelemetrySnapshot, ThermalState,
+    GateDomainEvent, HardwareTopology, Holder, HolderSummary, HumanIdleReading, JobProvenance,
+    MemoryPressure, PolicyOverrideSet, PowerSource, PressureSignals, PressureState, PriorityClass,
+    QosTier, QueueBlockReason, QueuedRequest, SlotRole, TelemetrySnapshot, ThermalState,
 };
-use crate::idle::{HumanIdleReading, PowerSource};
 use serde::{Deserialize, Serialize};
 
 pub const STATUS_SCHEMA_VERSION: u32 = 2;
-
-fn default_true() -> bool {
-    true
-}
 
 /// Line-delimited JSON requests sent from CLI clients to the daemon over the Unix socket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -23,8 +18,6 @@ pub enum ClientRequest {
         priority_class: PriorityClass,
         #[serde(default)]
         task_epoch_ms: Option<u64>,
-        #[serde(default = "default_true")]
-        allow_backfill: bool,
         /// Strictly proper ancestor PIDs (> 1) of the requesting process for deadlock-free
         /// process-tree re-entrancy detection when an intermediate child strips env vars.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -48,19 +41,9 @@ pub enum ClientRequest {
         #[serde(default, skip_serializing_if = "JobProvenance::is_empty")]
         provenance: JobProvenance,
     },
-    SetCap {
-        heavy_slots: Option<usize>,
-        jobserver_tokens: Option<usize>,
-        #[serde(default)]
-        reset: bool,
-    },
     SetOverride {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         heavy_slots: Option<usize>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        primary_slots: Option<usize>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        backfill_slots: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         jobserver_tokens: Option<usize>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -84,10 +67,7 @@ pub enum ClientRequest {
     },
     Reprioritize {
         request_id: u64,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        priority_class: Option<PriorityClass>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        allow_backfill: Option<bool>,
+        priority_class: PriorityClass,
         #[serde(default)]
         actor: String,
         #[serde(default)]
@@ -157,14 +137,8 @@ pub enum ServerMessage {
     Denied {
         reason: String,
     },
-    CapUpdated {
-        heavy_slot_limit: usize,
-        jobserver_token_target: usize,
-    },
     OverridesUpdated {
         heavy_slot_limit: usize,
-        primary_slot_limit: usize,
-        backfill_slot_limit: usize,
         jobserver_token_target: usize,
         overrides: Box<PolicyOverrideSet>,
     },
@@ -208,12 +182,6 @@ pub struct SubscriberSummary {
 pub struct HeavySlotsStatus {
     pub active: usize,
     pub limit: usize,
-    #[serde(default)]
-    pub primary_limit: usize,
-    #[serde(default)]
-    pub backfill_limit: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backfill_blocked_reason: Option<String>,
     pub queued: usize,
     pub cap_override: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

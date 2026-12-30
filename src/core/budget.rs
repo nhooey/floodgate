@@ -27,8 +27,6 @@ pub struct ExpiredOverride {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OverridePatch {
     pub heavy_slots: Option<usize>,
-    pub primary_slots: Option<usize>,
-    pub backfill_slots: Option<usize>,
     pub jobserver_tokens: Option<usize>,
     pub pause_classes: Vec<PriorityClass>,
     pub resume_classes: Vec<PriorityClass>,
@@ -46,10 +44,6 @@ pub struct PolicyOverrideSet {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heavy_slots: Option<OverrideLease<usize>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub primary_slots: Option<OverrideLease<usize>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backfill_slots: Option<OverrideLease<usize>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jobserver_tokens: Option<OverrideLease<usize>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pause_classes: BTreeMap<PriorityClass, OverrideLease<()>>,
@@ -58,8 +52,6 @@ pub struct PolicyOverrideSet {
 impl PolicyOverrideSet {
     pub fn is_empty(&self) -> bool {
         self.heavy_slots.is_none()
-            && self.primary_slots.is_none()
-            && self.backfill_slots.is_none()
             && self.jobserver_tokens.is_none()
             && self.pause_classes.is_empty()
     }
@@ -90,26 +82,6 @@ impl PolicyOverrideSet {
                     reason: lease.reason.clone(),
                 });
                 next.heavy_slots = None;
-            }
-        }
-        if let Some(lease) = &next.primary_slots {
-            if lease.expires_at_ms <= now_ms {
-                expired.push(ExpiredOverride {
-                    field: "primary_slots".to_string(),
-                    actor: lease.actor.clone(),
-                    reason: lease.reason.clone(),
-                });
-                next.primary_slots = None;
-            }
-        }
-        if let Some(lease) = &next.backfill_slots {
-            if lease.expires_at_ms <= now_ms {
-                expired.push(ExpiredOverride {
-                    field: "backfill_slots".to_string(),
-                    actor: lease.actor.clone(),
-                    reason: lease.reason.clone(),
-                });
-                next.backfill_slots = None;
             }
         }
         if let Some(lease) = &next.jobserver_tokens {
@@ -174,22 +146,6 @@ impl PolicyOverrideSet {
                 expires_at_ms,
             });
         }
-        if let Some(value) = patch.primary_slots {
-            next.primary_slots = Some(OverrideLease {
-                value,
-                actor: actor.clone(),
-                reason: reason.clone(),
-                expires_at_ms,
-            });
-        }
-        if let Some(value) = patch.backfill_slots {
-            next.backfill_slots = Some(OverrideLease {
-                value,
-                actor: actor.clone(),
-                reason: reason.clone(),
-                expires_at_ms,
-            });
-        }
         if let Some(value) = patch.jobserver_tokens {
             next.jobserver_tokens = Some(OverrideLease {
                 value,
@@ -234,7 +190,7 @@ pub fn validate_override_safety(
     let state_budget = policy.budget.for_state(controller.state);
     let base_tokens = topology
         .total_cores()
-        .saturating_sub(policy.interactive_reserve)
+        .saturating_sub(policy.budget.interactive_reserve)
         .max(1);
     let safety_tokens = state_budget.resolve_tokens(base_tokens);
     let safety_slots = state_budget.heavy_slots;
@@ -243,22 +199,6 @@ pub fn validate_override_safety(
         if req > safety_slots {
             return Err(format!(
                 "cannot set heavy_slots={req} above safety limit {safety_slots} while pressure state is {}",
-                controller.state
-            ));
-        }
-    }
-    if let Some(req) = patch.primary_slots {
-        if req > safety_slots {
-            return Err(format!(
-                "cannot set primary_slots={req} above safety limit {safety_slots} while pressure state is {}",
-                controller.state
-            ));
-        }
-    }
-    if let Some(req) = patch.backfill_slots {
-        if req > 0 {
-            return Err(format!(
-                "cannot set backfill_slots={req} while pressure state is {}",
                 controller.state
             ));
         }
@@ -311,15 +251,10 @@ impl fmt::Display for AdmissionBlockReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceBudget {
     pub heavy_slot_limit: usize,
-    pub primary_slot_limit: usize,
-    pub backfill_slot_limit: usize,
     pub jobserver_token_target: usize,
-    pub primary_fifo_tokens: usize,
-    pub backfill_fifo_tokens: usize,
+    pub fifo_tokens: usize,
     pub recommended_qos: QosTier,
-    pub backfill_qos: QosTier,
     pub admission_block_reason: Option<AdmissionBlockReason>,
-    pub backfill_block_reason: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub paused_classes: BTreeSet<PriorityClass>,
 }
@@ -336,13 +271,13 @@ pub fn compute_budget(
 ) -> ResourceBudget {
     let base_tokens = topology
         .total_cores()
-        .saturating_sub(policy.interactive_reserve)
+        .saturating_sub(policy.budget.interactive_reserve)
         .max(1);
 
     let warmup_remaining = controller.warmup_remaining_ms(policy);
     let state_budget = policy.budget.for_state(controller.state);
     let pressure_tokens = state_budget.resolve_tokens(base_tokens);
-    let state_qos = state_budget.qos;
+    let recommended_qos = state_budget.qos;
 
     let (mut pressure_heavy_slots, mut block_reason) = if warmup_remaining > 0 {
         (
@@ -368,9 +303,9 @@ pub fn compute_budget(
     // Never trickles in Critical or during warmup.
     if warmup_remaining == 0
         && controller.state == PressureState::Pressured
-        && policy.starvation.allow_in_pressured
+        && policy.starvation.allows_pressured()
         && active_holders == 0
-        && queue_head_wait_ms.is_some_and(|w| w >= policy.starvation.max_wait_ms)
+        && queue_head_wait_ms.is_some_and(|w| w >= policy.starvation.max_wait_ms())
     {
         pressure_heavy_slots = policy.starvation.trickle_slots.max(1);
         block_reason = None;
@@ -399,75 +334,14 @@ pub fn compute_budget(
         None => pressure_tokens,
     };
 
-    let recommended_qos = state_qos;
-    let backfill_qos = state_qos.max(policy.backfill.qos);
-
-    let baseline_primary = if heavy_slot_limit == 0 {
-        0
-    } else if controller.state == PressureState::Normal {
-        policy.backfill.primary_slots.min(heavy_slot_limit).max(1)
-    } else {
-        heavy_slot_limit
-    };
-    let primary_slot_limit = match overrides.primary_slots.as_ref().map(|l| l.value) {
-        Some(req) if heavy_slot_limit > 0 => {
-            if matches!(
-                controller.state,
-                PressureState::Pressured | PressureState::Critical
-            ) {
-                req.min(baseline_primary)
-            } else {
-                req.min(heavy_slot_limit)
-            }
-        }
-        Some(_) => 0,
-        None => baseline_primary,
-    };
-
-    let backfill_capacity = heavy_slot_limit.saturating_sub(primary_slot_limit);
-    let configured_backfill = match overrides.backfill_slots.as_ref().map(|l| l.value) {
-        Some(req) => req.min(policy.backfill.backfill_slots),
-        None => policy.backfill.backfill_slots,
-    };
-    let (backfill_slot_limit, backfill_block_reason) =
-        if backfill_capacity == 0 || configured_backfill == 0 {
-            (0, None)
-        } else {
-            match controller.backfill_eligible(policy) {
-                Ok(()) => (configured_backfill.min(backfill_capacity), None),
-                Err(reason) => (0, Some(reason.to_string())),
-            }
-        };
-
-    let primary_fifo_tokens = jobserver_token_target.saturating_sub(1).max(1);
-    let backfill_fifo_tokens = if controller.state == PressureState::Normal {
-        let e_base = topology.efficiency_cores.saturating_sub(1).max(1);
-        let base = match backfill_qos {
-            QosTier::Background => e_base,
-            QosTier::Default | QosTier::Utility => {
-                let half_target = (jobserver_token_target / 2).max(1);
-                half_target.max(e_base).min(primary_fifo_tokens)
-            }
-        };
-        match overrides.jobserver_tokens_value() {
-            Some(override_tokens) => override_tokens.saturating_sub(1).max(1).min(base),
-            None => base,
-        }
-    } else {
-        1
-    };
+    let fifo_tokens = jobserver_token_target.saturating_sub(1).max(1);
 
     ResourceBudget {
         heavy_slot_limit,
-        primary_slot_limit,
-        backfill_slot_limit,
         jobserver_token_target,
-        primary_fifo_tokens,
-        backfill_fifo_tokens,
+        fifo_tokens,
         recommended_qos,
-        backfill_qos,
         admission_block_reason: block_reason,
-        backfill_block_reason,
         paused_classes: overrides.paused_class_set(),
     }
 }
@@ -493,6 +367,7 @@ mod tests {
         BudgetPolicyConfig, HysteresisDurations, MemoryPressure, StateBudgetPolicy, ThermalState,
     };
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn nominal_budget_uses_default_slots_and_total_cores_minus_reserve() {
@@ -507,8 +382,8 @@ mod tests {
         assert_eq!(budget.heavy_slot_limit, 2);
         // 8 P-cores + 4 E-cores = 12 total - 2 interactive_reserve = 10 tokens.
         assert_eq!(budget.jobserver_token_target, 10);
+        assert_eq!(budget.fifo_tokens, 9);
         assert_eq!(budget.recommended_qos, QosTier::Default);
-        assert_eq!(budget.backfill_qos, QosTier::Default);
         assert_eq!(budget.admission_block_reason, None);
     }
 
@@ -577,13 +452,8 @@ mod tests {
     fn thermal_states_steer_qos_and_hold_admissions_at_serious() {
         let topo = sample_topology();
         let mut cfg = PolicyConfig::default();
-        cfg.sampling.warmup_ms = 0;
-        cfg.backfill.cpu_dwell_ms = 0;
-        cfg.hysteresis.escalate_after = HysteresisDurations {
-            elevated_ms: 0,
-            pressured_ms: 0,
-            critical_ms: 0,
-        };
+        cfg.sampling.warmup = Duration::ZERO;
+        cfg.hysteresis.escalate_after = HysteresisDurations::ZERO;
 
         let mut fair = nominal_telemetry(1_000);
         fair.thermal_state = ThermalState::Fair;
@@ -628,13 +498,8 @@ mod tests {
     fn supervisor_cap_override_tightens_but_cannot_bypass_safety_hold() {
         let topo = sample_topology();
         let mut cfg = PolicyConfig::default();
-        cfg.sampling.warmup_ms = 0;
-        cfg.backfill.cpu_dwell_ms = 0;
-        cfg.hysteresis.escalate_after = HysteresisDurations {
-            elevated_ms: 0,
-            pressured_ms: 0,
-            critical_ms: 0,
-        };
+        cfg.sampling.warmup = Duration::ZERO;
+        cfg.hysteresis.escalate_after = HysteresisDurations::ZERO;
         let patch = OverridePatch {
             heavy_slots: Some(1),
             jobserver_tokens: Some(4),
@@ -672,7 +537,7 @@ mod tests {
     fn override_leases_clamp_ttl_and_prune_on_expiry() {
         let patch = OverridePatch {
             heavy_slots: Some(1),
-            backfill_slots: Some(0),
+            jobserver_tokens: Some(4),
             pause_classes: vec![PriorityClass::Batch],
             ttl_ms: Some(9_999_999),
             actor: "agent".to_string(),
@@ -694,14 +559,17 @@ mod tests {
         let (pruned, expired_at) = active.prune_expired(40_000);
         assert!(pruned.is_empty());
         let fields: Vec<&str> = expired_at.iter().map(|e| e.field.as_str()).collect();
-        assert_eq!(fields, vec!["heavy_slots", "backfill_slots", "pause:batch"]);
+        assert_eq!(
+            fields,
+            vec!["heavy_slots", "jobserver_tokens", "pause:batch"]
+        );
     }
 
     #[test]
     fn high_load_avg_does_not_force_background_qos_under_normal_pressure() {
         let topo = sample_topology();
         let mut cfg = PolicyConfig::default();
-        cfg.sampling.warmup_ms = 0;
+        cfg.sampling.warmup = Duration::ZERO;
 
         let mut snap = nominal_telemetry(1_000);
         snap.load_avg_1m = 14.5; // Well above perf_cores (8) and total_cores (12).
@@ -716,14 +584,10 @@ mod tests {
     fn compute_budget_honors_custom_per_state_budgets() {
         let topo = sample_topology(); // 8P + 4E = 12 cores
         let mut cfg = PolicyConfig::default();
-        cfg.sampling.warmup_ms = 0;
-        cfg.interactive_reserve = 1; // base_tokens = 11
-        cfg.hysteresis.escalate_after = HysteresisDurations {
-            elevated_ms: 0,
-            pressured_ms: 0,
-            critical_ms: 0,
-        };
+        cfg.sampling.warmup = Duration::ZERO;
+        cfg.hysteresis.escalate_after = HysteresisDurations::ZERO;
         cfg.budget = BudgetPolicyConfig {
+            interactive_reserve: 1, // base_tokens = 11
             normal: StateBudgetPolicy {
                 heavy_slots: 1,
                 jobserver_fraction: Some(0.9),

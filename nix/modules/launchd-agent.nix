@@ -21,10 +21,6 @@ in
       "--heavy-slots"
       (toString cfg.heavySlots)
     ]
-    ++ lib.optionals (cfg.interactivePcoreReserve != null) [
-      "--interactive-pcore-reserve"
-      (toString cfg.interactivePcoreReserve)
-    ]
     ++ lib.optionals (cfg.socketPath != null) [
       "--socket"
       cfg.socketPath

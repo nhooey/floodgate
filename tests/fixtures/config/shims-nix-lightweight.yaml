@@ -1,10 +1,9 @@
-schema_version: 1
-shim_dir: __SHIM_DIR__
+schema-version: 1
+shim-dir: __SHIM_DIR__
 shims:
   nix:
     subcommands:
       - build
       - develop
       - [flake, check]
-    allow_backfill: false
-    inject_jobserver: false
+    inject-jobserver: false

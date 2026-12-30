@@ -1,7 +1,6 @@
 use super::budget::AdmissionBlockReason;
 use super::scheduler::Holder;
-use super::types::PressureState;
-use crate::idle::{HumanIdleReading, IdleTelemetrySnapshot, PowerSource};
+use super::types::{HumanIdleReading, IdleTelemetrySnapshot, PowerSource, PressureState};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 

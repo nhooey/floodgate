@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use floodgate::maintenance::{
     FloodgateExecutor, IR_SCHEMA_VERSION, InsideGateExecutor, MaintenanceConfig, QueueTicket,
     available_disk_gib, compute_status, drain_due_work, enqueue_ticket, format_drain_report,
-    format_maintenance_status, now_secs,
+    format_maintenance_status, load_queue_tickets, load_stamps, now_secs,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -170,9 +170,16 @@ fn main() -> ExitCode {
             };
             let state_dir = cfg.resolve_state_dir(cli.state_dir.as_deref());
             let free_gib = available_disk_gib(&cfg.disk_check_path);
-            match compute_status(&cfg, &state_dir, free_gib, now_secs())
-                .and_then(|st| format_maintenance_status(&st, *json))
-            {
+            let stamps = load_stamps(&state_dir, &cfg);
+            let tickets = match load_queue_tickets(&state_dir) {
+                Ok(t) => t,
+                Err(err) => {
+                    eprintln!("idle-maintenance status error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let status = compute_status(&cfg, &state_dir, free_gib, now_secs(), &stamps, &tickets);
+            match format_maintenance_status(&status, *json) {
                 Ok(out) => {
                     println!("{out}");
                     ExitCode::SUCCESS

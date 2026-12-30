@@ -2,7 +2,9 @@ use crate::support::{
     FakeTelemetry, GIB, PAGES_PER_MIB_16K, TestClient, fast_test_policy, floodgate_cmd,
     start_test_daemon, start_test_daemon_with_policy, test_paths, wait_for_status,
 };
-use floodgate::client::{DaemonStatusRead, format_status, send_cap_update};
+use floodgate::client::{
+    DaemonStatusRead, format_status, send_clear_override, send_override_update,
+};
 use floodgate::core::{MemoryPressure, PolicyConfig, PressureState, QosTier, ThermalState};
 use floodgate::daemon::{DaemonConfig, spawn_daemon};
 use floodgate::protocol::{STATUS_SCHEMA_VERSION, ServerMessage, StatusSnapshot};
@@ -126,22 +128,39 @@ fn pressure_and_thermal_gates_hold_new_admissions_without_starving_active() {
     telemetry.set_thermal(ThermalState::Nominal);
     assert!(matches!(c2.wait_for_grant(), ServerMessage::Granted { .. }));
 
-    // Critical memory pressure holds at 0 slots and shrinks tokens to 1 even with cap override.
+    // Critical memory pressure holds at 0 slots and shrinks tokens to 1; SetOverride refuses
+    // to raise caps above safety limits.
     telemetry.set_pressure(MemoryPressure::Critical);
     wait_for_status(&handle, &paths, |s| {
         s.pressure.state == PressureState::Critical
     });
-    let (slots, tokens) = send_cap_update(&paths.socket_path, Some(1), Some(4), false).unwrap();
-    assert_eq!(slots, 0);
-    assert_eq!(tokens, 1);
+    assert!(
+        send_override_update(
+            &paths.socket_path,
+            Some(1),
+            Some(4),
+            Vec::new(),
+            Some(60_000),
+            "test".to_string(),
+            "attempt raise under critical".to_string(),
+        )
+        .is_err()
+    );
 
     telemetry.set_pressure(MemoryPressure::Normal);
     wait_for_status(&handle, &paths, |s| {
         s.pressure.state == PressureState::Normal
     });
-    let (slots, tokens) = send_cap_update(&paths.socket_path, None, None, true).unwrap();
-    assert_eq!(slots, 2);
-    assert_eq!(tokens, 10);
+    let resp = send_clear_override(
+        &paths.socket_path,
+        true,
+        Vec::new(),
+        "test".to_string(),
+        "reset".to_string(),
+    )
+    .unwrap();
+    assert_eq!(resp.heavy_slot_limit, 2);
+    assert_eq!(resp.jobserver_token_target, 10);
 
     drop(c1);
     drop(c2);
@@ -271,7 +290,7 @@ fn starvation_trickle_admits_exactly_one_client_after_max_wait() {
     telemetry.set_snapshot(snap);
 
     let mut policy = fast_test_policy(2);
-    policy.starvation.max_wait_ms = 600_000; // 10 minutes
+    policy.starvation.max_wait = Duration::from_secs(600); // 10 minutes
     policy.starvation.trickle_slots = 1;
 
     let (paths, handle) =
@@ -487,9 +506,9 @@ fn provenance_and_live_holder_health_reported_in_status_json() {
 
     let telemetry = FakeTelemetry::nominal();
     let mut policy = fast_test_policy(2);
-    policy.health.sample_interval_ms = 100;
+    policy.health.sample_interval = Duration::from_millis(100);
     policy.health.stall_cpu_threshold_pct = 5.0;
-    policy.health.stall_after_ms = 150;
+    policy.health.stall_after = Duration::from_millis(150);
     let (paths, handle) =
         start_test_daemon_with_policy(&tmp, telemetry, policy, Duration::from_millis(50));
 

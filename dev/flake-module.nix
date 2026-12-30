@@ -102,14 +102,13 @@
                   settings = {
                     sampling = {
                       tick = "2s";
-                      rate_window = "15s";
+                      rate-window = "15s";
                       warmup = "5s";
                     };
-                    memory.swapin_mib_per_s.elevated = {
+                    memory.swapin-mib-per-s.elevated = {
                       enter = 6;
                       exit = 2;
                     };
-                    backfill.qos = "default";
                     shims.nix = {
                       subcommands = [
                         "build"
@@ -119,8 +118,8 @@
                           "check"
                         ]
                       ];
-                      passthrough_flags = [ "--dry-run" ];
-                      passthrough_subcommands = [
+                      passthrough-flags = [ "--dry-run" ];
+                      passthrough-subcommands = [
                         "eval"
                         "fmt"
                         [
@@ -128,10 +127,10 @@
                           "--command"
                         ]
                       ];
-                      class_rules = [
+                      class-rules = [
                         {
                           class = "bulk";
-                          args_contain = [
+                          args-contain = [
                             "/.direnv/"
                             ".direnv/"
                           ];

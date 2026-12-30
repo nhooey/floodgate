@@ -137,7 +137,7 @@ fn shim_gated_execution_acquires_slot_expands_slots_and_injects_jobserver() {
     let path_env = std::env::join_paths([&shim_dir, &real_dir]).unwrap();
 
     // 1. Explicit `floodgate shim fakecargo -- +nightly test` gates via daemon,
-    // expands ${SLOTS}, unsets CARGO_BUILD_JOBS, injects MAKEFLAGS, and appends args_by_role.
+    // expands ${SLOTS}, unsets CARGO_BUILD_JOBS, injects MAKEFLAGS, and appends args.
     let cargo_out = Command::new(bin)
         .env("PATH", &path_env)
         .env_remove("FLOODGATE_ACTIVE")
