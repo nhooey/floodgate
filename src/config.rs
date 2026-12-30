@@ -1,7 +1,8 @@
 use crate::core::{
-    Band, BudgetPolicyConfig, EventsPolicyConfig, HealthPolicyConfig, HysteresisConfig,
-    MemoryPolicyConfig, PolicyConfig, PressureState, PriorityPolicyConfig, SamplingConfig,
-    StarvationConfig, StateBudgetPolicy, SupervisorPolicyConfig, ThermalPolicyConfig,
+    Band, BudgetPolicyConfig, ConcurrencyConfig, EventsPolicyConfig, HealthPolicyConfig,
+    HysteresisConfig, MemoryPolicyConfig, PolicyConfig, PressureState, PriorityPolicyConfig,
+    SamplingConfig, StarvationConfig, StateBudgetPolicy, SupervisorPolicyConfig,
+    ThermalPolicyConfig,
 };
 pub use crate::core::{ShimClassRule, ShimToolConfig, SubcommandPattern};
 use cli_plugin_config::{LoadSpec, Loaded, NamedYaml};
@@ -76,6 +77,7 @@ pub struct Config {
     pub shim_dir: Option<PathBuf>,
     pub build_process_names: Vec<String>,
     pub sampling: SamplingConfig,
+    pub concurrency: ConcurrencyConfig,
     pub memory: MemoryPolicyConfig,
     pub thermal: ThermalPolicyConfig,
     pub hysteresis: HysteresisConfig,
@@ -185,6 +187,7 @@ impl Config {
     pub fn policy(&self) -> PolicyConfig {
         PolicyConfig {
             sampling: self.sampling,
+            concurrency: self.concurrency,
             memory: self.memory,
             thermal: self.thermal,
             hysteresis: self.hysteresis,
@@ -201,6 +204,7 @@ impl Config {
     pub fn into_policy(self) -> PolicyConfig {
         PolicyConfig {
             sampling: self.sampling,
+            concurrency: self.concurrency,
             memory: self.memory,
             thermal: self.thermal,
             hysteresis: self.hysteresis,
@@ -227,6 +231,8 @@ impl Config {
                 "sampling.tick must be at least 100ms".to_string(),
             ));
         }
+
+        validate_concurrency(&self.concurrency)?;
 
         // Higher-is-worse bands: exit must be strictly below enter (on the relaxing side).
         validate_upper_band(
@@ -328,6 +334,9 @@ impl Config {
     ) {
         if let Some(slots) = heavy_slots {
             self.budget.normal.heavy_slots = slots;
+            let capped = slots.max(1);
+            self.concurrency.max_slots = capped;
+            self.concurrency.min_slots = self.concurrency.min_slots.min(capped).max(1);
         }
         if let Some(reserve) = interactive_reserve {
             self.budget.interactive_reserve = reserve;
@@ -336,6 +345,78 @@ impl Config {
             self.sampling.tick = Duration::from_millis(ms.max(100));
         }
     }
+}
+
+fn validate_concurrency(concurrency: &ConcurrencyConfig) -> Result<(), ConfigError> {
+    if concurrency.min_slots < 1 {
+        return Err(ConfigError::Validation(
+            "concurrency.min-slots must be at least 1".to_string(),
+        ));
+    }
+    if concurrency.max_slots < concurrency.min_slots {
+        return Err(ConfigError::Validation(format!(
+            "concurrency.max-slots ({}) must be >= concurrency.min-slots ({})",
+            concurrency.max_slots, concurrency.min_slots
+        )));
+    }
+    if !concurrency.expand_cpu_max.is_finite()
+        || !concurrency.shrink_cpu_min.is_finite()
+        || concurrency.expand_cpu_max < 0.0
+        || concurrency.expand_cpu_max >= concurrency.shrink_cpu_min
+        || concurrency.shrink_cpu_min > 100.0
+    {
+        return Err(ConfigError::Validation(format!(
+            "concurrency CPU thresholds must satisfy 0 <= expand-cpu-max ({}) < shrink-cpu-min ({}) <= 100",
+            concurrency.expand_cpu_max, concurrency.shrink_cpu_min
+        )));
+    }
+    if !concurrency.hold_avail_mem_max.is_finite()
+        || !concurrency.expand_avail_mem_min.is_finite()
+        || concurrency.hold_avail_mem_max < 0.0
+        || concurrency.hold_avail_mem_max >= concurrency.expand_avail_mem_min
+        || concurrency.expand_avail_mem_min > 100.0
+    {
+        return Err(ConfigError::Validation(format!(
+            "concurrency memory thresholds must satisfy 0 <= hold-avail-mem-max ({}) < expand-avail-mem-min ({}) <= 100",
+            concurrency.hold_avail_mem_max, concurrency.expand_avail_mem_min
+        )));
+    }
+    if !concurrency.hold_swapout_mib_per_s.is_finite() || concurrency.hold_swapout_mib_per_s <= 0.0
+    {
+        return Err(ConfigError::Validation(format!(
+            "concurrency.hold-swapout-mib-per-s ({}) must be finite and > 0",
+            concurrency.hold_swapout_mib_per_s
+        )));
+    }
+    if !concurrency.opaque_worker_cpu_max.is_finite()
+        || concurrency.opaque_worker_cpu_max < 0.0
+        || concurrency.opaque_worker_cpu_max > 100.0
+    {
+        return Err(ConfigError::Validation(format!(
+            "concurrency.opaque-worker-cpu-max ({}) must be in [0.0, 100.0]",
+            concurrency.opaque_worker_cpu_max
+        )));
+    }
+    if concurrency.eta_window == 0 {
+        return Err(ConfigError::Validation(
+            "concurrency.eta-window must be at least 1".to_string(),
+        ));
+    }
+    if !concurrency.eta_decay.is_finite()
+        || concurrency.eta_decay <= 0.0
+        || concurrency.eta_decay > 1.0
+    {
+        return Err(ConfigError::Validation(format!(
+            "concurrency.eta-decay ({}) must be in (0.0, 1.0]",
+            concurrency.eta_decay
+        )));
+    }
+    if concurrency.drr_quantum == 0 {
+        return Err(ConfigError::Validation(
+            "concurrency.drr-quantum must be at least 1".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_supervisor(supervisor: &SupervisorPolicyConfig) -> Result<(), ConfigError> {
@@ -901,5 +982,39 @@ priority:
         let empty_class_rule =
             "shims:\n  nix:\n    match-all: true\n    class-rules:\n      - class: bulk\n";
         assert!(Config::from_yaml_str(empty_class_rule).is_err());
+    }
+
+    #[test]
+    fn concurrency_defaults_and_bounds_validation() {
+        let cfg = Config::default();
+        assert_eq!(cfg.concurrency.min_slots, 1);
+        assert_eq!(cfg.concurrency.max_slots, 4);
+        assert_eq!(cfg.concurrency.launch_cooldown, Duration::from_secs(5));
+        assert_eq!(cfg.concurrency.expand_cpu_max, 60.0);
+        assert_eq!(cfg.concurrency.shrink_cpu_min, 90.0);
+        assert_eq!(cfg.concurrency.expand_avail_mem_min, 35.0);
+        assert_eq!(cfg.concurrency.hold_avail_mem_max, 20.0);
+        assert_eq!(cfg.concurrency.hold_swapout_mib_per_s, 16.0);
+        assert_eq!(cfg.concurrency.expand_dwell, Duration::from_secs(5));
+        assert_eq!(cfg.concurrency.shrink_dwell, Duration::from_secs(3));
+        assert_eq!(cfg.concurrency.recovery_dwell, Duration::from_secs(5));
+        assert_eq!(cfg.concurrency.opaque_worker_cpu_max, 15.0);
+
+        for bad in [
+            "concurrency:\n  min-slots: 0\n",
+            "concurrency:\n  min-slots: 4\n  max-slots: 2\n",
+            "concurrency:\n  expand-cpu-max: 90\n  shrink-cpu-min: 90\n",
+            "concurrency:\n  shrink-cpu-min: 101\n",
+            "concurrency:\n  hold-avail-mem-max: 35\n  expand-avail-mem-min: 35\n",
+            "concurrency:\n  expand-avail-mem-min: 105\n",
+            "concurrency:\n  hold-swapout-mib-per-s: 0\n",
+            "concurrency:\n  opaque-worker-cpu-max: 120\n",
+            "concurrency:\n  unknown-field: 1\n",
+        ] {
+            assert!(
+                Config::from_yaml_str(bad).is_err(),
+                "expected invalid concurrency config to fail:\n{bad}"
+            );
+        }
     }
 }

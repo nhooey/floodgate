@@ -119,7 +119,14 @@ impl TelemetrySource for FakeTelemetry {
 
 pub fn fast_test_policy(heavy_slots: usize) -> PolicyConfig {
     let mut policy = PolicyConfig::default();
-    policy.budget.normal.heavy_slots = heavy_slots;
+    let slots = heavy_slots.max(1);
+    policy.budget.normal.heavy_slots = slots;
+    policy.concurrency.min_slots = slots;
+    policy.concurrency.max_slots = slots;
+    policy.concurrency.launch_cooldown = Duration::ZERO;
+    policy.concurrency.expand_dwell = Duration::ZERO;
+    policy.concurrency.shrink_dwell = Duration::ZERO;
+    policy.concurrency.recovery_dwell = Duration::ZERO;
     policy.sampling.warmup = Duration::ZERO;
     policy.hysteresis.escalate_after = HysteresisDurations::ZERO;
     policy.hysteresis.relax_after = HysteresisDurations::ZERO;
@@ -184,6 +191,24 @@ impl TestClient {
         priority_class: PriorityClass,
         task_epoch_ms: Option<u64>,
     ) -> Self {
+        Self::connect_and_acquire_full(
+            socket_path,
+            command,
+            priority_class,
+            task_epoch_ms,
+            floodgate::core::JobProvenance::default(),
+            false,
+        )
+    }
+
+    pub fn connect_and_acquire_full(
+        socket_path: &Path,
+        command: &str,
+        priority_class: PriorityClass,
+        task_epoch_ms: Option<u64>,
+        provenance: floodgate::core::JobProvenance,
+        fast_lane_hint: bool,
+    ) -> Self {
         let mut stream = UnixStream::connect(socket_path).expect("connect to daemon");
         stream
             .set_read_timeout(Some(Duration::from_secs(15)))
@@ -194,7 +219,8 @@ impl TestClient {
             priority_class,
             task_epoch_ms,
             ancestor_pids: Vec::new(),
-            provenance: floodgate::core::JobProvenance::default(),
+            provenance,
+            fast_lane_hint,
         };
         let mut line = serde_json::to_string(&req).unwrap();
         line.push('\n');

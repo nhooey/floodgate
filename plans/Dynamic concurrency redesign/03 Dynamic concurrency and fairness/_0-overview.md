@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - headroom-concurrency-controller-and-cooldown
   - per-key-duration-memory-and-bounded-fast-lane

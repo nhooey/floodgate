@@ -451,6 +451,7 @@ pub(crate) async fn handle_client_connection_async(
             task_epoch_ms,
             ancestor_pids,
             provenance,
+            fast_lane_hint,
         } => {
             let (queued_tx, mut queued_rx) = mpsc::channel(CLIENT_OUTBOX_CAPACITY);
             let (decision_tx, decision_rx) = oneshot::channel();
@@ -463,6 +464,7 @@ pub(crate) async fn handle_client_connection_async(
                     task_epoch_ms,
                     ancestor_pids,
                     provenance,
+                    fast_lane_hint,
                     outbox: ClientOutbox {
                         queued_tx,
                         decision_tx: Some(decision_tx),

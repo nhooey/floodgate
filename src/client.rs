@@ -129,6 +129,7 @@ pub struct RunOptions {
     pub require_ac: bool,
     pub headless_is_idle: bool,
     pub skip_exit_zero: bool,
+    pub fast_lane_hint: bool,
 }
 
 /// Execute a command gated by the daemon's priority admission queue or single-flight idle gate.
@@ -254,10 +255,12 @@ pub fn run_gated_command(opts: &RunOptions) -> io::Result<i32> {
         resolved_epoch_ms,
         ancestor_pids,
         provenance,
+        opts.fast_lane_hint,
     ) {
         Ok(AcquireOutcome::Granted(acquired)) => {
             let role_str = match acquired.role {
                 SlotRole::Primary => "primary",
+                SlotRole::FastLane => "fast_lane",
                 SlotRole::Idle => "idle",
             };
             (
@@ -436,6 +439,7 @@ fn acquire_slot(
     task_epoch_ms: u64,
     ancestor_pids: Vec<u32>,
     provenance: JobProvenance,
+    fast_lane_hint: bool,
 ) -> io::Result<AcquireOutcome> {
     let mut stream = UnixStream::connect(socket_path)?;
     let req = ClientRequest::Acquire {
@@ -445,6 +449,7 @@ fn acquire_slot(
         task_epoch_ms: Some(task_epoch_ms),
         ancestor_pids,
         provenance,
+        fast_lane_hint,
     };
     let mut encoded =
         serde_json::to_string(&req).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;

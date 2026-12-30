@@ -5,8 +5,8 @@ use crate::core::{
 use crate::jobserver::FifoJobserver;
 use crate::paths::{GatePaths, ensure_runtime_dir};
 use crate::protocol::{
-    HeavySlotsStatus, IdleStatus, PressureStatus, STATUS_SCHEMA_VERSION, StatusSnapshot,
-    SubscriberSummary,
+    FastLaneStatus, HeavySlotsStatus, IdleStatus, PressureStatus, STATUS_SCHEMA_VERSION,
+    StatusSnapshot, SubscriberSummary,
 };
 use crate::telemetry::now_ms;
 use std::fs;
@@ -45,6 +45,10 @@ pub(crate) fn build_status_snapshot(
     topology: HardwareTopology,
     subscribers: Vec<SubscriberSummary>,
 ) -> StatusSnapshot {
+    let cooldown_remaining_ms = state.launch_cooldown_remaining_ms(
+        telemetry.timestamp_ms,
+        policy.concurrency.launch_cooldown_ms(),
+    );
     StatusSnapshot {
         schema_version: STATUS_SCHEMA_VERSION,
         // Wall-clock timestamp strictly for status snapshot metadata (separated from monotonic scheduling clock).
@@ -56,11 +60,25 @@ pub(crate) fn build_status_snapshot(
         heavy_slots: HeavySlotsStatus {
             active: state.active_holders.len(),
             limit: budget.heavy_slot_limit,
+            target_limit: controller.concurrency.target_limit,
+            cooldown_remaining_ms,
+            hold_reason: controller.concurrency.hold_reason,
             queued: state.queue.len(),
             cap_override: state.overrides.heavy_slots_value(),
-            estimated_slot_duration_ms: state.median_slot_duration_ms(),
+            estimated_slot_duration_ms: state
+                .estimated_head_duration_ms(budget.eta_default_duration_ms),
             holders: state.active_holders.clone(),
             queue: state.queue.clone(),
+            active_by_repo: state.active_counts_by_repo(),
+        },
+        fast_lane: FastLaneStatus {
+            active: state.fast_lane_holders.len(),
+            limit: budget.fast_lane_max_slots,
+            paused_reason: state
+                .fast_lane_pause_reason(budget, telemetry.timestamp_ms)
+                .map(|r| r.to_string()),
+            holders: state.fast_lane_holders.clone(),
+            denylisted_keys: state.fast_lane_denylist.iter().cloned().collect(),
         },
         jobserver: jobserver.status(state.overrides.jobserver_tokens_value()),
         pressure: PressureStatus {

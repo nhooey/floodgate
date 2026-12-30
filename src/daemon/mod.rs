@@ -311,7 +311,10 @@ pub async fn run_daemon_async(
             .unwrap_or_default()
     };
     let controller = ControllerState::new(&last_sample, &topology, &config.policy);
-    let state = GateState::new();
+    let state = GateState::with_estimator(
+        config.policy.concurrency.eta_window,
+        config.policy.concurrency.eta_decay,
+    );
     let budget = compute_budget(
         &topology,
         &controller,

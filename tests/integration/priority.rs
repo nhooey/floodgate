@@ -6,7 +6,7 @@ use std::process::Command;
 use tempfile::TempDir;
 
 #[test]
-fn priority_classes_and_oldest_epoch_dequeue_in_deterministic_order() {
+fn priority_classes_dequeue_in_tier_then_fifo_order_without_task_epoch() {
     let tmp = TempDir::new().unwrap();
     let tel = FakeTelemetry::nominal();
     let (paths, handle) = start_test_daemon(&tmp, tel, 1);
@@ -20,7 +20,7 @@ fn priority_classes_and_oldest_epoch_dequeue_in_deterministic_order() {
     );
     assert!(matches!(holder.next_msg(), ServerMessage::Granted { .. }));
 
-    // Queue idle, batch, normal(newer), normal(older), interactive while slot is held.
+    // Queue idle, batch, normal(earlier/newer epoch), normal(later/older epoch), interactive.
     let mut c_idle = TestClient::connect_and_acquire_with_priority(
         &paths.socket_path,
         "idle-job",
@@ -37,25 +37,25 @@ fn priority_classes_and_oldest_epoch_dequeue_in_deterministic_order() {
     );
     assert!(matches!(c_batch.next_msg(), ServerMessage::Queued { .. }));
 
-    let mut c_normal_new = TestClient::connect_and_acquire_with_priority(
+    let mut c_normal_first = TestClient::connect_and_acquire_with_priority(
         &paths.socket_path,
-        "normal-new",
+        "normal-first",
         PriorityClass::Normal,
         Some(900),
     );
     assert!(matches!(
-        c_normal_new.next_msg(),
+        c_normal_first.next_msg(),
         ServerMessage::Queued { .. }
     ));
 
-    let mut c_normal_old = TestClient::connect_and_acquire_with_priority(
+    let mut c_normal_second = TestClient::connect_and_acquire_with_priority(
         &paths.socket_path,
-        "normal-old",
+        "normal-second",
         PriorityClass::Normal,
         Some(700),
     );
     assert!(matches!(
-        c_normal_old.next_msg(),
+        c_normal_second.next_msg(),
         ServerMessage::Queued { .. }
     ));
 
@@ -70,7 +70,7 @@ fn priority_classes_and_oldest_epoch_dequeue_in_deterministic_order() {
         ServerMessage::Queued { position: 1, .. }
     ));
 
-    // Verify status.json queue order matches (interactive, normal-old, normal-new, batch, idle).
+    // Verify status.json queue order matches (interactive, normal-first, normal-second, batch, idle).
     let snap = match read_status(&paths) {
         DaemonStatusRead::Online(s) => s,
         other => panic!("expected daemon online, got {other:?}"),
@@ -85,8 +85,8 @@ fn priority_classes_and_oldest_epoch_dequeue_in_deterministic_order() {
         queued_cmds,
         vec![
             "interactive-job",
-            "normal-old",
-            "normal-new",
+            "normal-first",
+            "normal-second",
             "batch-job",
             "idle-job"
         ]
@@ -100,15 +100,15 @@ fn priority_classes_and_oldest_epoch_dequeue_in_deterministic_order() {
     ));
     drop(c_interactive);
     assert!(matches!(
-        c_normal_old.wait_for_grant(),
+        c_normal_first.wait_for_grant(),
         ServerMessage::Granted { .. }
     ));
-    drop(c_normal_old);
+    drop(c_normal_first);
     assert!(matches!(
-        c_normal_new.wait_for_grant(),
+        c_normal_second.wait_for_grant(),
         ServerMessage::Granted { .. }
     ));
-    drop(c_normal_new);
+    drop(c_normal_second);
     assert!(matches!(
         c_batch.wait_for_grant(),
         ServerMessage::Granted { .. }
@@ -201,6 +201,85 @@ fn bulk_alias_queues_below_normal_and_interactive() {
         stderr.contains("held by: holder"),
         "expected holder info on waiting stderr, got: {stderr}"
     );
+
+    handle.stop().unwrap();
+}
+
+#[test]
+fn soft_per_repo_drr_interleaves_idle_repos_ahead_of_overlapping_burst() {
+    use floodgate::core::JobProvenance;
+
+    let tmp = TempDir::new().unwrap();
+    let tel = FakeTelemetry::nominal();
+    let (paths, handle) = start_test_daemon(&tmp, tel, 1);
+
+    let repo = |path: &str| JobProvenance {
+        repo_root: Some(path.to_string()),
+        tool: Some("cargo".to_string()),
+        subcommand: Some("build".to_string()),
+        ..JobProvenance::default()
+    };
+
+    // repo-a holds slot 1 and bursts a2 right behind it; repo-b and repo-c arrive after.
+    let mut a1 = TestClient::connect_and_acquire_full(
+        &paths.socket_path,
+        "a1",
+        PriorityClass::Normal,
+        Some(1_000),
+        repo("/work/repo-a"),
+        false,
+    );
+    assert!(matches!(a1.next_msg(), ServerMessage::Granted { .. }));
+
+    let mut a2 = TestClient::connect_and_acquire_full(
+        &paths.socket_path,
+        "a2",
+        PriorityClass::Normal,
+        Some(1_000),
+        repo("/work/repo-a"),
+        false,
+    );
+    assert!(matches!(a2.next_msg(), ServerMessage::Queued { .. }));
+
+    let mut b1 = TestClient::connect_and_acquire_full(
+        &paths.socket_path,
+        "b1",
+        PriorityClass::Normal,
+        Some(2_000),
+        repo("/work/repo-b"),
+        false,
+    );
+    assert!(matches!(b1.next_msg(), ServerMessage::Queued { .. }));
+
+    let mut c1 = TestClient::connect_and_acquire_full(
+        &paths.socket_path,
+        "c1",
+        PriorityClass::Normal,
+        Some(3_000),
+        repo("/work/repo-c"),
+        false,
+    );
+    assert!(matches!(c1.next_msg(), ServerMessage::Queued { .. }));
+
+    let snap = crate::support::wait_for_status(&handle, &paths, |s| s.heavy_slots.queue.len() == 3);
+    assert_eq!(snap.heavy_slots.active_by_repo["/work/repo-a"], 1);
+    let queued_cmds: Vec<&str> = snap
+        .heavy_slots
+        .queue
+        .iter()
+        .map(|q| q.command.as_str())
+        .collect();
+    // Idle repos b1 and c1 jump ahead of overlapping a2 even though repo-a has an older epoch.
+    assert_eq!(queued_cmds, vec!["b1", "c1", "a2"]);
+
+    // Releasing a1 serves b1, then c1, then a2.
+    drop(a1);
+    assert!(matches!(b1.wait_for_grant(), ServerMessage::Granted { .. }));
+    drop(b1);
+    assert!(matches!(c1.wait_for_grant(), ServerMessage::Granted { .. }));
+    drop(c1);
+    assert!(matches!(a2.wait_for_grant(), ServerMessage::Granted { .. }));
+    drop(a2);
 
     handle.stop().unwrap();
 }

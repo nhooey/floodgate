@@ -513,6 +513,7 @@ fn main() -> ExitCode {
                 require_ac,
                 headless_is_idle,
                 skip_exit_zero,
+                fast_lane_hint: false,
             };
             match run_gated_command(&opts) {
                 Ok(code) => exit_code_from_i32(code),
