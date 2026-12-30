@@ -1,9 +1,12 @@
 use crate::core::resolve_repo_root_with;
+use etcetera::base_strategy::{BaseStrategy, Xdg};
 use std::env;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+
+const APP_NAME: &str = "floodgate";
 
 /// Resolved filesystem paths used by the daemon and CLI clients.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,10 +32,10 @@ impl GatePaths {
         fifo_override: Option<PathBuf>,
     ) -> Self {
         let explicit_runtime_dir = env_path("FLOODGATE_RUNTIME_DIR").or(config_runtime_dir);
-        let state_dir = default_state_dir();
+        let state_dir = xdg_state_dir(APP_NAME);
         let runtime_dir = explicit_runtime_dir
             .clone()
-            .unwrap_or_else(|| default_runtime_dir(&state_dir));
+            .unwrap_or_else(|| xdg_runtime_dir(APP_NAME));
         let status_base_dir = explicit_runtime_dir.unwrap_or(state_dir);
 
         let socket_path = socket_override
@@ -63,6 +66,37 @@ impl GatePaths {
     }
 }
 
+/// Resolve `$XDG_CONFIG_HOME/<app_name>/config.yaml` (falling back to
+/// `~/.config/<app_name>/config.yaml`) via [`etcetera::base_strategy::Xdg`].
+pub fn xdg_config_path(app_name: &str) -> Result<PathBuf, etcetera::HomeDirError> {
+    let strategy = Xdg::new()?;
+    Ok(strategy.config_dir().join(app_name).join("config.yaml"))
+}
+
+/// Resolve `$XDG_STATE_HOME/<app_name>` (falling back to `~/.local/state/<app_name>`)
+/// via [`etcetera::base_strategy::Xdg`], or `/tmp/<app_name>` if home cannot be determined.
+pub fn xdg_state_dir(app_name: &str) -> PathBuf {
+    Xdg::new()
+        .ok()
+        .and_then(|strategy| strategy.state_dir())
+        .map(|dir| dir.join(app_name))
+        .unwrap_or_else(|| PathBuf::from("/tmp").join(app_name))
+}
+
+/// Resolve `$XDG_RUNTIME_DIR/<app_name>`, falling back to [`xdg_state_dir`] when
+/// `XDG_RUNTIME_DIR` is unset or relative.
+pub fn xdg_runtime_dir(app_name: &str) -> PathBuf {
+    if let Ok(strategy) = Xdg::new() {
+        if let Some(runtime_dir) = strategy.runtime_dir() {
+            return runtime_dir.join(app_name);
+        }
+        if let Some(state_dir) = strategy.state_dir() {
+            return state_dir.join(app_name);
+        }
+    }
+    PathBuf::from("/tmp").join(app_name)
+}
+
 /// Walk parent directories upward from `cwd` to locate the nearest repository root containing
 /// a `.git` directory or linked-worktree `.git` file, without spawning `git`.
 pub fn resolve_repo_root(cwd: &Path) -> Option<PathBuf> {
@@ -80,23 +114,6 @@ fn env_path(var: &str) -> Option<PathBuf> {
     env::var_os(var)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-}
-
-fn default_state_dir() -> PathBuf {
-    if let Some(xdg_state) = env_path("XDG_STATE_HOME") {
-        return xdg_state.join("floodgate");
-    }
-    if let Some(home) = env_path("HOME") {
-        return home.join(".local/state/floodgate");
-    }
-    PathBuf::from("/tmp/floodgate")
-}
-
-fn default_runtime_dir(fallback_state_dir: &Path) -> PathBuf {
-    if let Some(xdg_runtime) = env_path("XDG_RUNTIME_DIR") {
-        return xdg_runtime.join("floodgate");
-    }
-    fallback_state_dir.to_path_buf()
 }
 
 #[cfg(test)]
@@ -125,5 +142,32 @@ mod tests {
         ensure_runtime_dir(&target).unwrap();
         let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn xdg_config_path_uses_posix_layout() {
+        let path = xdg_config_path(APP_NAME).expect("XDG config path should resolve");
+        assert!(path.ends_with("floodgate/config.yaml"));
+        assert!(!path.to_string_lossy().contains("Application Support"));
+    }
+
+    #[test]
+    fn resolve_repo_root_handles_git_dir_and_linked_worktree_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt_root = tmp.path().join("linked-wt");
+        let sub = wt_root.join("a/b");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(
+            wt_root.join(".git"),
+            "gitdir: /tmp/main/.git/worktrees/wt\n",
+        )
+        .unwrap();
+        assert_eq!(resolve_repo_root(&sub), Some(wt_root));
+
+        let normal_root = tmp.path().join("normal-repo");
+        let sub2 = normal_root.join("nested");
+        fs::create_dir_all(normal_root.join(".git")).unwrap();
+        fs::create_dir_all(&sub2).unwrap();
+        assert_eq!(resolve_repo_root(&sub2), Some(normal_root));
     }
 }

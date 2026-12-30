@@ -8,7 +8,10 @@ cli-plugins.lib.mkCraneChecks {
   inherit pkgs lib craneLib;
   root = ../.;
   pname = "floodgate";
-  extraFilesets = [ ../tests/fixtures ];
+  extraFilesets = [
+    ../config
+    ../tests/fixtures
+  ];
   extraEnv = lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
     LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
   };

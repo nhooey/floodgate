@@ -52,17 +52,9 @@ impl TelemetrySource for NominalTelemetry {
 
 fn fast_policy() -> PolicyConfig {
     let mut policy = PolicyConfig::default();
-    policy.sampling.warmup_ms = 0;
-    policy.hysteresis.escalate_after = HysteresisDurations {
-        elevated_ms: 0,
-        pressured_ms: 0,
-        critical_ms: 0,
-    };
-    policy.hysteresis.relax_after = HysteresisDurations {
-        elevated_ms: 0,
-        pressured_ms: 0,
-        critical_ms: 0,
-    };
+    policy.sampling.warmup = Duration::ZERO;
+    policy.hysteresis.escalate_after = HysteresisDurations::ZERO;
+    policy.hysteresis.relax_after = HysteresisDurations::ZERO;
     policy
 }
 

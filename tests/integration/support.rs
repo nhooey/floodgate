@@ -3,10 +3,9 @@ use floodgate::core::{
     HardwareTopology, HysteresisDurations, MemoryPressure, PolicyConfig, PriorityClass,
     TelemetrySnapshot, ThermalState,
 };
-use floodgate::daemon::{DaemonConfig, DaemonHandle, spawn_daemon_with_controllers};
+use floodgate::daemon::{DaemonConfig, DaemonHandle, spawn_daemon_with_idle_telemetry};
 use floodgate::idle::{MockIdleTelemetry, PowerSource};
 use floodgate::paths::GatePaths;
-use floodgate::process_tree::{ProcessTreeController, QosSweepResult};
 use floodgate::protocol::{ClientRequest, ServerMessage, StatusSnapshot};
 use floodgate::telemetry::TelemetrySource;
 use std::collections::VecDeque;
@@ -121,31 +120,10 @@ impl TelemetrySource for FakeTelemetry {
 pub fn fast_test_policy(heavy_slots: usize) -> PolicyConfig {
     let mut policy = PolicyConfig::default();
     policy.budget.normal.heavy_slots = heavy_slots;
-    policy.sampling.warmup_ms = 0;
-    policy.backfill.cpu_dwell_ms = 0;
-    policy.hysteresis.escalate_after = HysteresisDurations {
-        elevated_ms: 0,
-        pressured_ms: 0,
-        critical_ms: 0,
-    };
-    policy.hysteresis.relax_after = HysteresisDurations {
-        elevated_ms: 0,
-        pressured_ms: 0,
-        critical_ms: 0,
-    };
+    policy.sampling.warmup = Duration::ZERO;
+    policy.hysteresis.escalate_after = HysteresisDurations::ZERO;
+    policy.hysteresis.relax_after = HysteresisDurations::ZERO;
     policy
-}
-
-pub struct NoopProcessTree;
-
-impl ProcessTreeController for NoopProcessTree {
-    fn apply_background_qos(&self, _root_pid: u32) -> QosSweepResult {
-        QosSweepResult::default()
-    }
-
-    fn clear_background_qos(&self, _root_pid: u32) -> QosSweepResult {
-        QosSweepResult::default()
-    }
 }
 
 pub fn test_paths(dir: &Path) -> GatePaths {
@@ -169,11 +147,10 @@ pub fn start_test_daemon_with_policy(
         tick_interval,
         leak_grace: Duration::from_millis(120),
     };
-    let handle = spawn_daemon_with_controllers(
+    let handle = spawn_daemon_with_idle_telemetry(
         config,
         telemetry,
         Arc::new(MockIdleTelemetry::idle(0, PowerSource::Ac)),
-        Arc::new(NoopProcessTree),
     )
     .expect("daemon should start");
     (paths, handle)
@@ -193,13 +170,12 @@ pub fn start_test_daemon(
 }
 
 pub struct TestClient {
-    stream: UnixStream,
     reader: BufReader<UnixStream>,
 }
 
 impl TestClient {
     pub fn connect_and_acquire(socket_path: &Path, command: &str) -> Self {
-        Self::connect_and_acquire_full(socket_path, command, PriorityClass::Normal, None, true)
+        Self::connect_and_acquire_with_priority(socket_path, command, PriorityClass::Normal, None)
     }
 
     pub fn connect_and_acquire_with_priority(
@@ -207,16 +183,6 @@ impl TestClient {
         command: &str,
         priority_class: PriorityClass,
         task_epoch_ms: Option<u64>,
-    ) -> Self {
-        Self::connect_and_acquire_full(socket_path, command, priority_class, task_epoch_ms, true)
-    }
-
-    pub fn connect_and_acquire_full(
-        socket_path: &Path,
-        command: &str,
-        priority_class: PriorityClass,
-        task_epoch_ms: Option<u64>,
-        allow_backfill: bool,
     ) -> Self {
         let mut stream = UnixStream::connect(socket_path).expect("connect to daemon");
         stream
@@ -227,7 +193,6 @@ impl TestClient {
             command: command.to_string(),
             priority_class,
             task_epoch_ms,
-            allow_backfill,
             ancestor_pids: Vec::new(),
             provenance: floodgate::core::JobProvenance::default(),
         };
@@ -236,16 +201,9 @@ impl TestClient {
         stream.write_all(line.as_bytes()).unwrap();
         stream.flush().unwrap();
 
-        let reader = BufReader::new(stream.try_clone().unwrap());
-        Self { stream, reader }
-    }
-
-    pub fn report_child_pid(&mut self, pid: u32) {
-        let req = ClientRequest::ReportChildPid { pid };
-        let mut line = serde_json::to_string(&req).unwrap();
-        line.push('\n');
-        self.stream.write_all(line.as_bytes()).unwrap();
-        self.stream.flush().unwrap();
+        Self {
+            reader: BufReader::new(stream),
+        }
     }
 
     pub fn next_msg(&mut self) -> ServerMessage {
@@ -292,13 +250,10 @@ pub fn wait_for_status(
 /// stripped so integration tests remain hermetic even when `cargo test` runs under a host shim.
 pub fn floodgate_cmd() -> std::process::Command {
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_floodgate"));
-    for var in [
-        "FLOODGATE_ACTIVE",
-        "FLOODGATE_SLOT_ID",
-        "FLOODGATE_ROLE",
-        "FLOODGATE_TASK_EPOCH_MS",
-    ] {
-        cmd.env_remove(var);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("FLOODGATE") {
+            cmd.env_remove(key);
+        }
     }
     cmd
 }

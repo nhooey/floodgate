@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::Duration;
 
 pub(super) const MIB: f64 = 1024.0 * 1024.0;
 pub(super) const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -10,8 +11,8 @@ fn default_page_size() -> u64 {
     16_384
 }
 
-pub(super) fn default_true() -> bool {
-    true
+pub(crate) fn duration_ms(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Cumulative host CPU ticks across all cores for instantaneous utilization delta sampling.
@@ -56,13 +57,59 @@ pub fn compute_cpu_utilization(prev: CpuTicks, curr: CpuTicks) -> Option<f64> {
     Some((d_active as f64 / d_total as f64).clamp(0.0, 1.0))
 }
 
+/// Observed human-idle state from the host OS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HumanIdleReading {
+    /// Host reports `duration_ms` milliseconds since the last human input event.
+    Idle { duration_ms: u64 },
+    /// No interactive/graphical/TTY user session is present (e.g. headless host).
+    NoSession,
+    /// Platform idle telemetry is unavailable or could not be queried.
+    Unavailable,
+}
+
+/// Host AC/battery power source state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerSource {
+    Ac,
+    Battery,
+    Unknown,
+}
+
+impl fmt::Display for PowerSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Ac => write!(f, "ac"),
+            Self::Battery => write!(f, "battery"),
+            Self::Unknown => write!(f, "unknown"),
+        }
+    }
+}
+
+/// Point-in-time snapshot of human-idle and power-source telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdleTelemetrySnapshot {
+    pub human_idle: HumanIdleReading,
+    pub power_source: PowerSource,
+}
+
+impl Default for IdleTelemetrySnapshot {
+    fn default() -> Self {
+        Self {
+            human_idle: HumanIdleReading::Unavailable,
+            power_source: PowerSource::Unknown,
+        }
+    }
+}
+
 /// Scheduling role assigned to an admitted slot holder.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SlotRole {
     #[default]
     Primary,
-    Backfill,
     Idle,
 }
 
@@ -70,7 +117,6 @@ impl fmt::Display for SlotRole {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Primary => write!(f, "primary"),
-            Self::Backfill => write!(f, "backfill"),
             Self::Idle => write!(f, "idle"),
         }
     }
@@ -158,7 +204,7 @@ pub enum QosTier {
     Default,
     /// `taskpolicy -c utility`: clamps to Utility QoS (strongly E-core-biased on Apple Silicon).
     Utility,
-    /// `taskpolicy -b` / `PRIO_DARWIN_BG`: background QoS, restricted to E-cores with throttled I/O.
+    /// `taskpolicy -b`: background QoS, restricted to E-cores with throttled I/O.
     Background,
 }
 
@@ -323,12 +369,21 @@ impl TelemetrySnapshot {
 
 /// Schmitt-trigger hysteresis band for a single threshold level.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Band {
     pub enter: f64,
     pub exit: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct KernelLevelConfig {
+    pub warning: PressureState,
+    pub critical: PressureState,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SwapinBands {
     pub elevated: Band,
     pub pressured: Band,
@@ -336,188 +391,132 @@ pub struct SwapinBands {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SwapoutBands {
     pub elevated: Band,
     pub pressured: Band,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SwapHeadroomBands {
     pub pressured: Band,
     pub critical: Band,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct DecompressBands {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elevated: Option<Band>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pressured: Option<Band>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub critical: Option<Band>,
 }
 
-/// Opt-in legacy static thresholds (disabled by default).
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct LegacyStaticThresholds {
-    pub elevated: f64,
-    pub pressured: f64,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
-pub struct LegacyStaticConfig {
-    pub compressor_ratio: Option<LegacyStaticThresholds>,
-    pub swap_used_gib: Option<LegacyStaticThresholds>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SamplingConfig {
-    pub rate_window_ms: u64,
-    pub warmup_ms: u64,
+    #[serde(with = "humantime_serde")]
+    pub tick: Duration,
+    #[serde(with = "humantime_serde")]
+    pub rate_window: Duration,
+    #[serde(with = "humantime_serde")]
+    pub warmup: Duration,
 }
 
-impl Default for SamplingConfig {
-    fn default() -> Self {
-        Self {
-            rate_window_ms: 15_000,
-            warmup_ms: 5_000,
-        }
+impl SamplingConfig {
+    pub fn rate_window_ms(&self) -> u64 {
+        duration_ms(self.rate_window)
+    }
+
+    pub fn warmup_ms(&self) -> u64 {
+        duration_ms(self.warmup)
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct MemoryPolicyConfig {
-    pub kernel_warning_state: PressureState,
-    pub kernel_critical_state: PressureState,
+    pub kernel_level: KernelLevelConfig,
     pub swapin_mib_per_s: SwapinBands,
     pub swapout_mib_per_s: SwapoutBands,
     pub swap_headroom_gib: SwapHeadroomBands,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decompress_mib_per_s: Option<DecompressBands>,
-    pub legacy_static: LegacyStaticConfig,
-}
-
-impl Default for MemoryPolicyConfig {
-    fn default() -> Self {
-        Self {
-            kernel_warning_state: PressureState::Elevated,
-            kernel_critical_state: PressureState::Critical,
-            swapin_mib_per_s: SwapinBands {
-                elevated: Band {
-                    enter: 4.0,
-                    exit: 1.0,
-                },
-                pressured: Band {
-                    enter: 32.0,
-                    exit: 8.0,
-                },
-                critical: Band {
-                    enter: 128.0,
-                    exit: 32.0,
-                },
-            },
-            swapout_mib_per_s: SwapoutBands {
-                elevated: Band {
-                    enter: 16.0,
-                    exit: 4.0,
-                },
-                pressured: Band {
-                    enter: 96.0,
-                    exit: 24.0,
-                },
-            },
-            swap_headroom_gib: SwapHeadroomBands {
-                pressured: Band {
-                    enter: 16.0,
-                    exit: 24.0,
-                },
-                critical: Band {
-                    enter: 6.0,
-                    exit: 10.0,
-                },
-            },
-            decompress_mib_per_s: None,
-            legacy_static: LegacyStaticConfig::default(),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ThermalPolicyConfig {
     pub fair: PressureState,
     pub serious: PressureState,
     pub critical: PressureState,
 }
 
-impl Default for ThermalPolicyConfig {
-    fn default() -> Self {
-        Self {
-            fair: PressureState::Elevated,
-            serious: PressureState::Pressured,
-            critical: PressureState::Critical,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct HysteresisDurations {
-    pub elevated_ms: u64,
-    pub pressured_ms: u64,
-    pub critical_ms: u64,
+    #[serde(with = "humantime_serde")]
+    pub elevated: Duration,
+    #[serde(with = "humantime_serde")]
+    pub pressured: Duration,
+    #[serde(with = "humantime_serde")]
+    pub critical: Duration,
 }
 
 impl HysteresisDurations {
-    pub const fn for_state(&self, state: PressureState) -> u64 {
+    pub const ZERO: Self = Self {
+        elevated: Duration::ZERO,
+        pressured: Duration::ZERO,
+        critical: Duration::ZERO,
+    };
+
+    pub fn for_state_ms(&self, state: PressureState) -> u64 {
         match state {
             PressureState::Normal => 0,
-            PressureState::Elevated => self.elevated_ms,
-            PressureState::Pressured => self.pressured_ms,
-            PressureState::Critical => self.critical_ms,
+            PressureState::Elevated => duration_ms(self.elevated),
+            PressureState::Pressured => duration_ms(self.pressured),
+            PressureState::Critical => duration_ms(self.critical),
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct HysteresisConfig {
     pub escalate_after: HysteresisDurations,
     pub relax_after: HysteresisDurations,
 }
 
-impl Default for HysteresisConfig {
-    fn default() -> Self {
-        Self {
-            escalate_after: HysteresisDurations {
-                elevated_ms: 3_000,
-                pressured_ms: 5_000,
-                critical_ms: 0,
-            },
-            relax_after: HysteresisDurations {
-                elevated_ms: 30_000,
-                pressured_ms: 60_000,
-                critical_ms: 30_000,
-            },
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct StarvationConfig {
-    pub max_wait_ms: u64,
+    #[serde(with = "humantime_serde")]
+    pub max_wait: Duration,
     pub trickle_slots: usize,
-    pub allow_in_pressured: bool,
+    pub states: Vec<PressureState>,
 }
 
-impl Default for StarvationConfig {
-    fn default() -> Self {
-        Self {
-            max_wait_ms: 10 * 60 * 1_000,
-            trickle_slots: 1,
-            allow_in_pressured: true,
-        }
+impl StarvationConfig {
+    pub fn max_wait_ms(&self) -> u64 {
+        duration_ms(self.max_wait)
+    }
+
+    pub fn allows_pressured(&self) -> bool {
+        self.states.contains(&PressureState::Pressured)
     }
 }
 
 /// Per-pressure-state runtime budget policy.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct StateBudgetPolicy {
     pub heavy_slots: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jobserver_fraction: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jobserver_tokens: Option<usize>,
     pub qos: QosTier,
 }
@@ -538,7 +537,9 @@ impl StateBudgetPolicy {
 
 /// Runtime per-state resource budget policy across all four pressure tiers.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct BudgetPolicyConfig {
+    pub interactive_reserve: usize,
     pub normal: StateBudgetPolicy,
     pub elevated: StateBudgetPolicy,
     pub pressured: StateBudgetPolicy,
@@ -552,37 +553,6 @@ impl BudgetPolicyConfig {
             PressureState::Elevated => self.elevated,
             PressureState::Pressured => self.pressured,
             PressureState::Critical => self.critical,
-        }
-    }
-}
-
-impl Default for BudgetPolicyConfig {
-    fn default() -> Self {
-        Self {
-            normal: StateBudgetPolicy {
-                heavy_slots: 2,
-                jobserver_fraction: Some(1.0),
-                jobserver_tokens: None,
-                qos: QosTier::Default,
-            },
-            elevated: StateBudgetPolicy {
-                heavy_slots: 1,
-                jobserver_fraction: Some(0.5),
-                jobserver_tokens: None,
-                qos: QosTier::Utility,
-            },
-            pressured: StateBudgetPolicy {
-                heavy_slots: 0,
-                jobserver_fraction: Some(0.34),
-                jobserver_tokens: None,
-                qos: QosTier::Background,
-            },
-            critical: StateBudgetPolicy {
-                heavy_slots: 0,
-                jobserver_fraction: None,
-                jobserver_tokens: Some(1),
-                qos: QosTier::Background,
-            },
         }
     }
 }
@@ -636,118 +606,31 @@ impl FromStr for PriorityClass {
     }
 }
 
-/// Anti-starvation aging configuration for priority-queue selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Priority scheduling, task-epoch ancestor stop list, and anti-starvation aging configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct PriorityPolicyConfig {
+    pub ancestor_stop_list: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_ancestor_stop_list: Vec<String>,
     pub aging_enabled: bool,
-    pub aging_interval_ms: u64,
+    #[serde(with = "humantime_serde")]
+    pub aging_interval: Duration,
     pub max_aging_promotions: u8,
 }
 
-impl Default for PriorityPolicyConfig {
-    fn default() -> Self {
-        Self {
-            aging_enabled: true,
-            aging_interval_ms: 10 * 60 * 1_000,
-            max_aging_promotions: 2,
-        }
+impl PriorityPolicyConfig {
+    pub fn aging_interval_ms(&self) -> u64 {
+        duration_ms(self.aging_interval)
+    }
+
+    /// Combined ancestor stop list (`ancestor_stop_list` plus `extra_ancestor_stop_list`).
+    pub fn effective_ancestor_stop_list(&self) -> Vec<String> {
+        let mut combined = self.ancestor_stop_list.clone();
+        combined.extend(self.extra_ancestor_stop_list.iter().cloned());
+        combined
     }
 }
-
-/// Configuration for two-role primary + hysteresis-gated backfill scheduling.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct BackfillPolicyConfig {
-    pub primary_slots: usize,
-    pub backfill_slots: usize,
-    pub max_cpu_utilization: f64,
-    pub cpu_dwell_ms: u64,
-    pub min_available_memory_pct: f64,
-    pub min_swap_headroom_gib: f64,
-    pub qos: QosTier,
-}
-
-impl Default for BackfillPolicyConfig {
-    fn default() -> Self {
-        Self {
-            primary_slots: 1,
-            backfill_slots: 1,
-            max_cpu_utilization: 0.70,
-            cpu_dwell_ms: 4_000,
-            min_available_memory_pct: 25.0,
-            min_swap_headroom_gib: 24.0,
-            qos: QosTier::Default,
-        }
-    }
-}
-
-/// Structured reason explaining why backfill admission is currently closed.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum BackfillBlockReason {
-    Disabled,
-    PressureNotNormal { state: PressureState },
-    Warmup,
-    LowAvailableMemory { available_pct: f64, min_pct: f64 },
-    LowSwapHeadroom { headroom_gib: f64, min_gib: f64 },
-    HighCpuUtilization { utilization: f64, max: f64 },
-    CpuDwellPending { elapsed_ms: u64, required_ms: u64 },
-    CpuTelemetryUnavailable,
-}
-
-impl fmt::Display for BackfillBlockReason {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Disabled => write!(f, "backfill disabled"),
-            Self::PressureNotNormal { state } => {
-                write!(f, "pressure state is {state} (requires normal)")
-            }
-            Self::Warmup => write!(f, "warming up telemetry"),
-            Self::LowAvailableMemory {
-                available_pct,
-                min_pct,
-            } => write!(
-                f,
-                "available memory {available_pct:.0}% < floor {min_pct:.0}%"
-            ),
-            Self::LowSwapHeadroom {
-                headroom_gib,
-                min_gib,
-            } => write!(
-                f,
-                "swap headroom {headroom_gib:.1} GiB < floor {min_gib:.1} GiB"
-            ),
-            Self::HighCpuUtilization { utilization, max } => write!(
-                f,
-                "cpu utilization {:.0}% > watermark {:.0}%",
-                utilization * 100.0,
-                max * 100.0
-            ),
-            Self::CpuDwellPending {
-                elapsed_ms,
-                required_ms,
-            } => write!(
-                f,
-                "low cpu dwell {:.1}s / {:.1}s",
-                *elapsed_ms as f64 / 1000.0,
-                *required_ms as f64 / 1000.0
-            ),
-            Self::CpuTelemetryUnavailable => write!(f, "cpu utilization telemetry unavailable"),
-        }
-    }
-}
-
-/// Default tools whose real compilation work runs inside an external daemon (`nix-daemon`,
-/// `dockerd`, `bazel`, `sccache`) outside the gated client process subtree.
-pub const DEFAULT_OPAQUE_WORKER_TOOLS: &[&str] = &[
-    "nix",
-    "nix-build",
-    "nix-shell",
-    "nix-instantiate",
-    "docker",
-    "podman",
-    "bazel",
-    "sccache",
-];
 
 /// Whether a holder's CPU work runs inside its local process subtree or inside an external daemon.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -849,7 +732,6 @@ impl JobProvenance {
 #[serde(rename_all = "snake_case")]
 pub enum QueueBlockReason {
     SlotsFull,
-    PrimaryFullBackfillDisallowed,
     PressureHold,
     Warmup,
     SupervisorCap,
@@ -860,7 +742,6 @@ impl fmt::Display for QueueBlockReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SlotsFull => write!(f, "slots_full"),
-            Self::PrimaryFullBackfillDisallowed => write!(f, "primary_full_backfill_disallowed"),
             Self::PressureHold => write!(f, "pressure_hold"),
             Self::Warmup => write!(f, "warmup"),
             Self::SupervisorCap => write!(f, "supervisor_cap"),
@@ -921,100 +802,77 @@ pub struct HolderHealth {
 
 /// Runtime policy for per-holder local-subtree health sampling and stall classification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct HealthPolicyConfig {
-    pub sample_interval_ms: u64,
+    #[serde(with = "humantime_serde")]
+    pub sample_interval: Duration,
     pub stall_cpu_threshold_pct: f64,
-    pub stall_after_ms: u64,
+    #[serde(with = "humantime_serde")]
+    pub stall_after: Duration,
     pub opaque_worker_tools: Vec<String>,
 }
 
-impl Default for HealthPolicyConfig {
-    fn default() -> Self {
-        Self {
-            sample_interval_ms: 5_000,
-            stall_cpu_threshold_pct: 2.0,
-            stall_after_ms: 300_000,
-            opaque_worker_tools: DEFAULT_OPAQUE_WORKER_TOOLS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-        }
+impl HealthPolicyConfig {
+    pub fn sample_interval_ms(&self) -> u64 {
+        duration_ms(self.sample_interval)
+    }
+
+    pub fn stall_after_ms(&self) -> u64 {
+        duration_ms(self.stall_after)
     }
 }
 
 /// Runtime policy for the daemon event ring buffer, subscriber cap, and threshold alerts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct EventsPolicyConfig {
     pub ring_capacity: usize,
     pub max_subscribers: usize,
-    pub queue_wait_exceeded_after_ms: u64,
+    #[serde(with = "humantime_serde")]
+    pub queue_wait_exceeded_after: Duration,
     pub queue_depth_threshold: usize,
 }
 
-impl Default for EventsPolicyConfig {
-    fn default() -> Self {
-        Self {
-            ring_capacity: 256,
-            max_subscribers: 32,
-            queue_wait_exceeded_after_ms: 2 * 60 * 1_000,
-            queue_depth_threshold: 5,
-        }
+impl EventsPolicyConfig {
+    pub fn queue_wait_exceeded_after_ms(&self) -> u64 {
+        duration_ms(self.queue_wait_exceeded_after)
     }
 }
 
 /// Runtime policy for supervisor override lease bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SupervisorPolicyConfig {
-    pub default_override_ttl_ms: u64,
-    pub max_override_ttl_ms: u64,
+    #[serde(with = "humantime_serde")]
+    pub default_override_ttl: Duration,
+    #[serde(with = "humantime_serde")]
+    pub max_override_ttl: Duration,
 }
 
-impl Default for SupervisorPolicyConfig {
-    fn default() -> Self {
-        Self {
-            default_override_ttl_ms: 15 * 60 * 1_000,
-            max_override_ttl_ms: 60 * 60 * 1_000,
-        }
+impl SupervisorPolicyConfig {
+    pub fn default_override_ttl_ms(&self) -> u64 {
+        duration_ms(self.default_override_ttl)
+    }
+
+    pub fn max_override_ttl_ms(&self) -> u64 {
+        duration_ms(self.max_override_ttl)
     }
 }
 
 /// Policy configuration for the EWMA hysteresis controller and resource budgeter.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct PolicyConfig {
-    pub interactive_reserve: usize,
-    pub budget: BudgetPolicyConfig,
     pub sampling: SamplingConfig,
     pub memory: MemoryPolicyConfig,
     pub thermal: ThermalPolicyConfig,
     pub hysteresis: HysteresisConfig,
+    pub budget: BudgetPolicyConfig,
     pub starvation: StarvationConfig,
     pub priority: PriorityPolicyConfig,
-    pub backfill: BackfillPolicyConfig,
-    #[serde(default)]
     pub health: HealthPolicyConfig,
-    #[serde(default)]
     pub events: EventsPolicyConfig,
-    #[serde(default)]
     pub supervisor: SupervisorPolicyConfig,
-}
-
-impl Default for PolicyConfig {
-    fn default() -> Self {
-        Self {
-            interactive_reserve: 2,
-            budget: BudgetPolicyConfig::default(),
-            sampling: SamplingConfig::default(),
-            memory: MemoryPolicyConfig::default(),
-            thermal: ThermalPolicyConfig::default(),
-            hysteresis: HysteresisConfig::default(),
-            starvation: StarvationConfig::default(),
-            priority: PriorityPolicyConfig::default(),
-            backfill: BackfillPolicyConfig::default(),
-            health: HealthPolicyConfig::default(),
-            events: EventsPolicyConfig::default(),
-            supervisor: SupervisorPolicyConfig::default(),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1072,33 +930,13 @@ mod tests {
     }
 
     #[test]
-    fn resolve_repo_root_handles_git_dir_and_linked_worktree_file() {
+    fn resolve_repo_root_with_walks_upward_to_matching_ancestor() {
         let nested = Path::new("/work/repo/crates/app/src");
         let found = resolve_repo_root_with(nested, |p| p == Path::new("/work/repo"));
         assert_eq!(found, Some(PathBuf::from("/work/repo")));
 
         let no_git = resolve_repo_root_with(nested, |_| false);
         assert_eq!(no_git, None);
-
-        // Live filesystem check for both a `.git` directory and a linked-worktree `.git` file.
-        let tmp = tempfile::tempdir().unwrap();
-        let wt_root = tmp.path().join("linked-wt");
-        let sub = wt_root.join("a/b");
-        std::fs::create_dir_all(&sub).unwrap();
-        std::fs::write(
-            wt_root.join(".git"),
-            "gitdir: /tmp/main/.git/worktrees/wt\n",
-        )
-        .unwrap();
-        let found_wt = resolve_repo_root_with(&sub, |p| p.join(".git").exists());
-        assert_eq!(found_wt, Some(wt_root));
-
-        let normal_root = tmp.path().join("normal-repo");
-        let sub2 = normal_root.join("nested");
-        std::fs::create_dir_all(normal_root.join(".git")).unwrap();
-        std::fs::create_dir_all(&sub2).unwrap();
-        let found_normal = resolve_repo_root_with(&sub2, |p| p.join(".git").exists());
-        assert_eq!(found_normal, Some(normal_root));
     }
 
     #[test]

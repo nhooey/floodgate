@@ -1,10 +1,10 @@
 sampling:
   tick: 2s
 memory:
-  swapin_mib_per_s:
+  swapin-mib-per-s:
     elevated:
       enter: 6
       exit: 2
 hysteresis:
-  escalate_after:
+  escalate-after:
     elevated: 4s

@@ -1,24 +1,19 @@
-schema_version: 1
-shim_dir: __SHIM_DIR__
+schema-version: 1
+shim-dir: __SHIM_DIR__
 shims:
   fakecargo:
     subcommands: [build, test]
-    allow_backfill: true
-    inject_jobserver: true
-    env_by_role:
-      primary:
-        RUST_TEST_THREADS: "${SLOTS}"
-        CARGO_BUILD_JOBS: null
-    args_by_role:
-      primary: ["--extra=${SLOTS}"]
+    inject-jobserver: true
+    env:
+      RUST_TEST_THREADS: "${SLOTS}"
+      CARGO_BUILD_JOBS: null
+    args: ["--extra=${SLOTS}"]
   fakenix:
     subcommands:
       - build
       - [flake, check]
-    value_flags:
+    value-flags:
       --option: 2
-    allow_backfill: false
-    inject_jobserver: false
-    env_by_role:
-      primary:
-        NIX_CONFIG: "max-jobs = 2"
+    inject-jobserver: false
+    env:
+      NIX_CONFIG: "max-jobs = 2"

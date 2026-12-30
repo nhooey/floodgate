@@ -325,7 +325,7 @@ impl EventEpisodeTracker {
         let queue_len = state.queue.len();
         for (idx, req) in state.queue.iter().enumerate() {
             let wait_ms = now_ms.saturating_sub(req.enqueued_at_ms);
-            if wait_ms >= cfg.queue_wait_exceeded_after_ms {
+            if wait_ms >= cfg.queue_wait_exceeded_after_ms() {
                 next_wait_exceeded.insert(req.id);
                 if !self.wait_exceeded_requests.contains(&req.id) {
                     events.push(GateEventPayload::QueueWaitExceeded {
@@ -451,20 +451,15 @@ mod tests {
         let cfg = EventsPolicyConfig {
             ring_capacity: 64,
             max_subscribers: 8,
-            queue_wait_exceeded_after_ms: 10_000,
+            queue_wait_exceeded_after: std::time::Duration::from_secs(10),
             queue_depth_threshold: 2,
         };
         let budget = ResourceBudget {
             heavy_slot_limit: 2,
-            primary_slot_limit: 1,
-            backfill_slot_limit: 1,
             jobserver_token_target: 8,
-            primary_fifo_tokens: 7,
-            backfill_fifo_tokens: 4,
+            fifo_tokens: 7,
             recommended_qos: QosTier::Default,
-            backfill_qos: QosTier::Default,
             admission_block_reason: None,
-            backfill_block_reason: None,
             paused_classes: BTreeSet::new(),
         };
 

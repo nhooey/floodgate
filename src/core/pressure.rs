@@ -1,7 +1,6 @@
 use super::types::{
-    BackfillBlockReason, DecompressBands, GIB, HardwareTopology, LegacyStaticConfig, MIB,
-    MemoryPressure, PolicyConfig, PressureState, SwapHeadroomBands, SwapinBands, SwapoutBands,
-    TelemetrySnapshot, ThermalState,
+    DecompressBands, HardwareTopology, MIB, MemoryPressure, PolicyConfig, PressureState,
+    SwapHeadroomBands, SwapinBands, SwapoutBands, TelemetrySnapshot, ThermalState,
 };
 use serde::{Deserialize, Serialize};
 
@@ -142,7 +141,6 @@ pub struct SignalLevels {
     pub swapout: PressureState,
     pub swap_headroom: PressureState,
     pub decompress: PressureState,
-    pub legacy_static: PressureState,
 }
 
 impl Default for SignalLevels {
@@ -154,7 +152,6 @@ impl Default for SignalLevels {
             swapout: PressureState::Normal,
             swap_headroom: PressureState::Normal,
             decompress: PressureState::Normal,
-            legacy_static: PressureState::Normal,
         }
     }
 }
@@ -167,7 +164,6 @@ impl SignalLevels {
             .max(self.swapout)
             .max(self.swap_headroom)
             .max(self.decompress)
-            .max(self.legacy_static)
     }
 }
 
@@ -212,7 +208,6 @@ pub struct ControllerState {
     pub last_counters: Option<CounterSnapshot>,
     pub last_load_avg_1m: f64,
     pub last_cpu_utilization: Option<f64>,
-    pub cpu_low_since_ms: Option<u64>,
     pub last_headroom_gib: Option<f64>,
     pub last_available_pct: Option<f64>,
     pending: PendingTransition,
@@ -232,7 +227,6 @@ impl ControllerState {
             last_counters: None,
             last_load_avg_1m: snap.load_avg_1m,
             last_cpu_utilization: snap.cpu_utilization,
-            cpu_low_since_ms: None,
             last_headroom_gib: snap.swap_headroom_gib(),
             last_available_pct: snap.available_memory_pct(topology.total_memory_bytes),
             pending: PendingTransition::None,
@@ -241,67 +235,9 @@ impl ControllerState {
         init
     }
 
-    /// Evaluate whether the hysteresis-gated backfill admission criteria are satisfied.
-    pub fn backfill_eligible(&self, cfg: &PolicyConfig) -> Result<(), BackfillBlockReason> {
-        if cfg.backfill.backfill_slots == 0 {
-            return Err(BackfillBlockReason::Disabled);
-        }
-        if self.state != PressureState::Normal {
-            return Err(BackfillBlockReason::PressureNotNormal { state: self.state });
-        }
-        if !self.is_warmed_up(cfg) {
-            return Err(BackfillBlockReason::Warmup);
-        }
-        if let Some(avail) = self.last_available_pct {
-            if avail < cfg.backfill.min_available_memory_pct {
-                return Err(BackfillBlockReason::LowAvailableMemory {
-                    available_pct: avail,
-                    min_pct: cfg.backfill.min_available_memory_pct,
-                });
-            }
-        }
-        if let Some(headroom) = self.last_headroom_gib {
-            if headroom < cfg.backfill.min_swap_headroom_gib {
-                return Err(BackfillBlockReason::LowSwapHeadroom {
-                    headroom_gib: headroom,
-                    min_gib: cfg.backfill.min_swap_headroom_gib,
-                });
-            }
-        }
-        if cfg.backfill.cpu_dwell_ms == 0 {
-            if let Some(util) = self.last_cpu_utilization {
-                if util > cfg.backfill.max_cpu_utilization {
-                    return Err(BackfillBlockReason::HighCpuUtilization {
-                        utilization: util,
-                        max: cfg.backfill.max_cpu_utilization,
-                    });
-                }
-            }
-            return Ok(());
-        }
-        match (self.last_cpu_utilization, self.cpu_low_since_ms) {
-            (Some(util), Some(since)) if util <= cfg.backfill.max_cpu_utilization => {
-                let elapsed = self.last_sample_ms.saturating_sub(since);
-                if elapsed >= cfg.backfill.cpu_dwell_ms {
-                    Ok(())
-                } else {
-                    Err(BackfillBlockReason::CpuDwellPending {
-                        elapsed_ms: elapsed,
-                        required_ms: cfg.backfill.cpu_dwell_ms,
-                    })
-                }
-            }
-            (Some(util), _) => Err(BackfillBlockReason::HighCpuUtilization {
-                utilization: util,
-                max: cfg.backfill.max_cpu_utilization,
-            }),
-            (None, _) => Err(BackfillBlockReason::CpuTelemetryUnavailable),
-        }
-    }
-
     pub fn warmup_remaining_ms(&self, cfg: &PolicyConfig) -> u64 {
         let elapsed = self.last_sample_ms.saturating_sub(self.started_at_ms);
-        cfg.sampling.warmup_ms.saturating_sub(elapsed)
+        cfg.sampling.warmup_ms().saturating_sub(elapsed)
     }
 
     pub fn is_warmed_up(&self, cfg: &PolicyConfig) -> bool {
@@ -359,9 +295,6 @@ impl ControllerState {
                 self.ewma.decompress_mib_per_s
             ));
         }
-        if self.signal_levels.legacy_static > PressureState::Normal {
-            out.push("legacy static threshold".to_string());
-        }
         out
     }
 
@@ -370,7 +303,7 @@ impl ControllerState {
         if self.state == PressureState::Normal {
             return None;
         }
-        let relax_secs = cfg.hysteresis.relax_after.for_state(self.state) / 1000;
+        let relax_secs = cfg.hysteresis.relax_after.for_state_ms(self.state) / 1000;
         let next_state = self.state.relax_one_step();
 
         if self.signal_levels.swapin >= self.state {
@@ -595,31 +528,6 @@ fn eval_decompress_band(
     entered.max(retained)
 }
 
-fn eval_legacy_static(
-    snap: &TelemetrySnapshot,
-    topology: &HardwareTopology,
-    legacy: &LegacyStaticConfig,
-) -> PressureState {
-    let mut level = PressureState::Normal;
-    if let Some(comp) = legacy.compressor_ratio {
-        let ratio = snap.compressor_ratio(topology.total_memory_bytes);
-        if ratio >= comp.pressured {
-            level = level.max(PressureState::Pressured);
-        } else if ratio >= comp.elevated {
-            level = level.max(PressureState::Elevated);
-        }
-    }
-    if let Some(swap) = legacy.swap_used_gib {
-        let swap_gib = snap.swap_used_bytes as f64 / GIB;
-        if swap_gib >= swap.pressured {
-            level = level.max(PressureState::Pressured);
-        } else if swap_gib >= swap.elevated {
-            level = level.max(PressureState::Elevated);
-        }
-    }
-    level
-}
-
 /// Pure controller step: updates EWMA rates, evaluates per-signal Schmitt triggers,
 /// and applies escalation/relaxation hysteresis dwell timers.
 pub fn step(
@@ -632,14 +540,14 @@ pub fn step(
     let ewma = match prev.last_counters {
         Some(ref counters) => prev
             .ewma
-            .update(counters, snap, cfg.sampling.rate_window_ms),
+            .update(counters, snap, cfg.sampling.rate_window_ms()),
         None => prev.ewma,
     };
 
     let kernel = match snap.memory_pressure {
         MemoryPressure::Normal => PressureState::Normal,
-        MemoryPressure::Warning => cfg.memory.kernel_warning_state,
-        MemoryPressure::Critical => cfg.memory.kernel_critical_state,
+        MemoryPressure::Warning => cfg.memory.kernel_level.warning,
+        MemoryPressure::Critical => cfg.memory.kernel_level.critical,
     };
 
     let thermal = match snap.thermal_state {
@@ -670,7 +578,6 @@ pub fn step(
         ewma.decompress_mib_per_s,
         cfg.memory.decompress_mib_per_s.as_ref(),
     );
-    let legacy_static = eval_legacy_static(snap, topology, &cfg.memory.legacy_static);
 
     let signal_levels = SignalLevels {
         kernel,
@@ -679,7 +586,6 @@ pub fn step(
         swapout,
         swap_headroom,
         decompress,
-        legacy_static,
     };
     let raw = signal_levels.raw_max();
 
@@ -688,7 +594,7 @@ pub fn step(
             PendingTransition::Escalate { target, since_ms } if raw >= target => since_ms,
             _ => now,
         };
-        let required_ms = cfg.hysteresis.escalate_after.for_state(raw);
+        let required_ms = cfg.hysteresis.escalate_after.for_state_ms(raw);
         if now.saturating_sub(escalate_since) >= required_ms {
             (raw, now, PendingTransition::None, None)
         } else {
@@ -707,7 +613,7 @@ pub fn step(
             PendingTransition::Relax { since_ms } => since_ms,
             _ => now,
         };
-        let required_ms = cfg.hysteresis.relax_after.for_state(prev.state);
+        let required_ms = cfg.hysteresis.relax_after.for_state_ms(prev.state);
         if now.saturating_sub(relax_since) >= required_ms {
             let next_state = prev.state.relax_one_step();
             if raw < next_state {
@@ -734,16 +640,6 @@ pub fn step(
         (prev.state, prev.since_ms, PendingTransition::None, None)
     };
 
-    let cpu_low_since_ms = if state == PressureState::Normal
-        && snap
-            .cpu_utilization
-            .is_some_and(|u| u <= cfg.backfill.max_cpu_utilization)
-    {
-        prev.cpu_low_since_ms.or(Some(now))
-    } else {
-        None
-    };
-
     ControllerState {
         state,
         since_ms,
@@ -755,7 +651,6 @@ pub fn step(
         last_counters: Some(CounterSnapshot::from_telemetry(snap)),
         last_load_avg_1m: snap.load_avg_1m,
         last_cpu_utilization: snap.cpu_utilization,
-        cpu_low_since_ms,
         last_headroom_gib: headroom_gib,
         last_available_pct: snap.available_memory_pct(topology.total_memory_bytes),
         pending,
@@ -766,7 +661,7 @@ pub fn step(
 mod tests {
     use super::super::budget::{AdmissionBlockReason, PolicyOverrideSet, compute_budget};
     use super::super::test_helpers::*;
-    use super::super::types::{LegacyStaticThresholds, QosTier};
+    use super::super::types::QosTier;
     use super::*;
 
     #[test]
@@ -915,7 +810,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_static_disabled_by_default() {
+    fn cold_compressor_and_swap_stay_normal_without_paging() {
         let topo = sample_topology();
         let cfg = PolicyConfig::default();
         let mut snap = nominal_telemetry(0);
@@ -926,31 +821,6 @@ mod tests {
         let ctrl = ControllerState::new(&snap, &topo, &cfg);
         let (ctrl, _) = advance_seconds(ctrl, snap, &topo, &cfg, 10, 0, 0);
         assert_eq!(ctrl.state, PressureState::Normal);
-    }
-
-    #[test]
-    fn legacy_static_enabled_holds() {
-        let topo = sample_topology();
-        let mut cfg = PolicyConfig::default();
-        cfg.memory.legacy_static.compressor_ratio = Some(LegacyStaticThresholds {
-            elevated: 0.25,
-            pressured: 0.40,
-        });
-        cfg.memory.legacy_static.swap_used_gib = Some(LegacyStaticThresholds {
-            elevated: 4.0,
-            pressured: 8.0,
-        });
-
-        let mut snap = nominal_telemetry(0);
-        snap.compressor_bytes = 16 * GIB_U64; // 50% >= 40%
-        snap.swap_used_bytes = 10 * GIB_U64; // 10 GiB >= 8 GiB
-        snap.swap_total_bytes = 12 * GIB_U64;
-
-        let ctrl = ControllerState::new(&snap, &topo, &cfg);
-        let (ctrl, _) = advance_seconds(ctrl, snap, &topo, &cfg, 6, 0, 0);
-        assert_eq!(ctrl.state, PressureState::Pressured);
-        let budget = compute_budget(&topo, &ctrl, &cfg, &PolicyOverrideSet::default(), 0, None);
-        assert_eq!(budget.heavy_slot_limit, 0);
     }
 
     #[test]

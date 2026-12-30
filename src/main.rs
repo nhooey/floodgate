@@ -1,12 +1,13 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use floodgate::client::{
-    RunOptions, SubscribeOptions, exit_code_from_i32, format_status, read_status,
-    run_gated_command, run_subscribe, send_cancel_queued, send_clear_override,
-    send_override_update, send_reprioritize,
+    RunOptions, SubscribeOptions, exit_code_from_i32, read_status, run_gated_command,
+    run_subscribe, send_cancel_queued, send_clear_override, send_override_update,
+    send_reprioritize,
 };
-use floodgate::config::Config;
+use floodgate::config::{Config, DEFAULTS_YAML};
 use floodgate::core::{ControllerState, PriorityClass, step};
 use floodgate::daemon::{DaemonConfig, run_daemon_foreground_with_factory};
+use floodgate::format::format_status;
 use floodgate::paths::GatePaths;
 use floodgate::shim::{ShimInvocationOptions, detect_multicall_invocation, run_shim};
 use floodgate::telemetry::{NativeTelemetry, TelemetrySource};
@@ -68,11 +69,12 @@ impl From<CliRunClass> for PriorityClass {
 
 #[derive(Subcommand, Debug)]
 enum ConfigCommands {
-    /// Print the effective YAML configuration to stdout.
-    Show,
-
-    /// Print the default YAML configuration to stdout.
-    PrintDefault,
+    /// Print the effective YAML configuration with provenance annotations (or embedded defaults with `--defaults`).
+    Show {
+        /// Emit the embedded `config/defaults.yaml` verbatim without merging user or env layers.
+        #[arg(long)]
+        defaults: bool,
+    },
 
     /// Load and validate the YAML configuration file.
     Check,
@@ -80,18 +82,14 @@ enum ConfigCommands {
 
 #[derive(Subcommand, Debug)]
 enum QueueCommands {
-    /// Change a queued waiter's priority class and/or backfill eligibility.
+    /// Change a queued waiter's priority class.
     Reprioritize {
         /// Request ID shown in `floodgate status --json`.
         request_id: u64,
 
         /// New priority class (`interactive`, `normal`, `batch`, `idle`).
         #[arg(long, value_enum)]
-        class: Option<CliRunClass>,
-
-        /// Override whether this queued waiter may take a backfill slot.
-        #[arg(long, num_args = 0..=1, default_missing_value = "true")]
-        allow_backfill: Option<bool>,
+        class: CliRunClass,
 
         /// Mandatory audit reason recorded in `supervisor.changed`.
         #[arg(long)]
@@ -126,7 +124,7 @@ enum Commands {
         heavy_slots: Option<usize>,
 
         /// Override cores reserved for interactive responsiveness.
-        #[arg(long, alias = "interactive-pcore-reserve")]
+        #[arg(long)]
         interactive_reserve: Option<usize>,
 
         /// Override telemetry polling interval in milliseconds.
@@ -178,15 +176,6 @@ enum Commands {
         #[arg(long)]
         no_taskpolicy: bool,
 
-        /// Allow this command to be admitted into a background backfill slot (default: true).
-        #[arg(
-            long,
-            num_args = 0..=1,
-            default_value_t = true,
-            default_missing_value = "true"
-        )]
-        allow_backfill: bool,
-
         /// Command and arguments to execute once admitted.
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
@@ -204,14 +193,6 @@ enum Commands {
         /// Override maximum heavy-command slots (0 holds new admissions).
         #[arg(long)]
         heavy_slots: Option<usize>,
-
-        /// Override primary heavy-command slots.
-        #[arg(long)]
-        primary_slots: Option<usize>,
-
-        /// Override backfill heavy-command slots.
-        #[arg(long)]
-        backfill_slots: Option<usize>,
 
         /// Override maximum jobserver tokens.
         #[arg(long)]
@@ -354,7 +335,7 @@ fn run_sample(
     let telemetry =
         NativeTelemetry::new(None).with_build_process_names(config.build_process_names.clone());
     let topology = telemetry.topology();
-    let policy = config.to_policy_config();
+    let policy = config.policy();
 
     let first = telemetry.sample();
     let mut controller = ControllerState::new(&first, &topology, &policy);
@@ -450,10 +431,11 @@ fn main() -> ExitCode {
                 cli.jobserver_fifo,
             );
             let build_process_names = file_cfg.build_process_names.clone();
+            let tick_interval = file_cfg.sampling.tick.max(Duration::from_millis(100));
             let config = DaemonConfig {
                 paths,
-                policy: file_cfg.to_policy_config(),
-                tick_interval: file_cfg.sampling.tick.max(Duration::from_millis(100)),
+                policy: file_cfg.into_policy(),
+                tick_interval,
                 leak_grace: Duration::from_secs(3),
             };
             match run_daemon_foreground_with_factory(config, move |on_pressure_change| {
@@ -478,7 +460,6 @@ fn main() -> ExitCode {
             headless_is_idle,
             skip_exit_zero,
             no_taskpolicy,
-            allow_backfill,
             command,
         } => {
             let loaded_cfg = Config::load(cli.config.as_deref()).unwrap_or_default();
@@ -515,8 +496,7 @@ fn main() -> ExitCode {
                 class,
                 task_epoch_ms: task_epoch,
                 ancestor_stop_list: loaded_cfg.priority.effective_ancestor_stop_list(),
-                allow_backfill,
-                role_overrides: None,
+                shim_overrides: None,
                 try_only,
                 min_human_idle,
                 require_ac,
@@ -555,8 +535,6 @@ fn main() -> ExitCode {
         }
         Commands::Cap {
             heavy_slots,
-            primary_slots,
-            backfill_slots,
             jobserver_tokens,
             ttl,
             reason,
@@ -594,8 +572,6 @@ fn main() -> ExitCode {
                 send_override_update(
                     &paths.socket_path,
                     heavy_slots,
-                    primary_slots,
-                    backfill_slots,
                     jobserver_tokens,
                     Vec::new(),
                     ttl_ms,
@@ -606,11 +582,8 @@ fn main() -> ExitCode {
             match res {
                 Ok(resp) => {
                     println!(
-                        "floodgate: updated caps (heavy_slots={}, primary_slots={}, backfill_slots={}, jobserver_tokens={})",
-                        resp.heavy_slot_limit,
-                        resp.primary_slot_limit,
-                        resp.backfill_slot_limit,
-                        resp.jobserver_token_target
+                        "floodgate: updated caps (heavy_slots={}, jobserver_tokens={})",
+                        resp.heavy_slot_limit, resp.jobserver_token_target
                     );
                     ExitCode::SUCCESS
                 }
@@ -653,8 +626,6 @@ fn main() -> ExitCode {
             let target_class: PriorityClass = class.into();
             match send_override_update(
                 &paths.socket_path,
-                None,
-                None,
                 None,
                 None,
                 vec![target_class],
@@ -713,7 +684,6 @@ fn main() -> ExitCode {
                 QueueCommands::Reprioritize {
                     request_id,
                     class,
-                    allow_backfill,
                     reason,
                     actor,
                 } => {
@@ -721,17 +691,10 @@ fn main() -> ExitCode {
                         eprintln!("floodgate queue reprioritize error: --reason must not be empty");
                         return ExitCode::FAILURE;
                     }
-                    if class.is_none() && allow_backfill.is_none() {
-                        eprintln!(
-                            "floodgate queue reprioritize error: must pass --class and/or --allow-backfill"
-                        );
-                        return ExitCode::FAILURE;
-                    }
                     match send_reprioritize(
                         &paths.socket_path,
                         request_id,
-                        class.map(Into::into),
-                        allow_backfill,
+                        class.into(),
                         actor,
                         reason,
                     ) {
@@ -768,8 +731,14 @@ fn main() -> ExitCode {
             }
         }
         Commands::Config { action } => match action {
-            ConfigCommands::Show => {
-                match Config::load(cli.config.as_deref()).and_then(|cfg| cfg.to_yaml_string()) {
+            ConfigCommands::Show { defaults: true } => {
+                print!("{DEFAULTS_YAML}");
+                ExitCode::SUCCESS
+            }
+            ConfigCommands::Show { defaults: false } => {
+                match Config::load_loaded(cli.config.as_deref())
+                    .and_then(|loaded| loaded.render_annotated_yaml().map_err(Into::into))
+                {
                     Ok(yaml) => {
                         print!("{yaml}");
                         ExitCode::SUCCESS
@@ -780,16 +749,6 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            ConfigCommands::PrintDefault => match Config::default().to_yaml_string() {
-                Ok(yaml) => {
-                    print!("{yaml}");
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("floodgate config error: {err}");
-                    ExitCode::FAILURE
-                }
-            },
             ConfigCommands::Check => match Config::load(cli.config.as_deref()) {
                 Ok(_) => {
                     println!("config ok");
@@ -1024,26 +983,25 @@ mod tests {
     }
 
     #[test]
-    fn cli_parses_allow_backfill_flag_variants() {
-        let default_run = Cli::try_parse_from(["floodgate", "run", "--", "true"]).unwrap();
+    fn cli_parses_config_show_defaults_and_rejects_print_default() {
+        let show = Cli::try_parse_from(["floodgate", "config", "show"]).unwrap();
         assert!(matches!(
-            default_run.command,
-            Commands::Run {
-                allow_backfill: true,
-                ..
+            show.command,
+            Commands::Config {
+                action: ConfigCommands::Show { defaults: false }
             }
         ));
 
-        let no_backfill =
-            Cli::try_parse_from(["floodgate", "run", "--allow-backfill=false", "--", "true"])
-                .unwrap();
+        let show_defaults =
+            Cli::try_parse_from(["floodgate", "config", "show", "--defaults"]).unwrap();
         assert!(matches!(
-            no_backfill.command,
-            Commands::Run {
-                allow_backfill: false,
-                ..
+            show_defaults.command,
+            Commands::Config {
+                action: ConfigCommands::Show { defaults: true }
             }
         ));
+
+        assert!(Cli::try_parse_from(["floodgate", "config", "print-default"]).is_err());
     }
 
     #[test]
@@ -1093,10 +1051,8 @@ mod tests {
             "cap",
             "--heavy-slots",
             "1",
-            "--primary-slots",
-            "1",
-            "--backfill-slots",
-            "0",
+            "--jobserver-tokens",
+            "6",
             "--ttl",
             "10m",
             "--reason",
@@ -1107,8 +1063,7 @@ mod tests {
             cap.command,
             Commands::Cap {
                 heavy_slots: Some(1),
-                primary_slots: Some(1),
-                backfill_slots: Some(0),
+                jobserver_tokens: Some(6),
                 ttl: Some(_),
                 ..
             }
@@ -1151,7 +1106,6 @@ mod tests {
             "42",
             "--class",
             "interactive",
-            "--allow-backfill=false",
             "--reason",
             "unblock PR check",
         ])
@@ -1161,8 +1115,7 @@ mod tests {
             Commands::Queue {
                 action: QueueCommands::Reprioritize {
                     request_id: 42,
-                    class: Some(CliRunClass::Interactive),
-                    allow_backfill: Some(false),
+                    class: CliRunClass::Interactive,
                     ..
                 }
             }

@@ -1,10 +1,10 @@
 use crate::support::{
-    FakeTelemetry, NoopProcessTree, TestClient, fast_test_policy, start_test_daemon, test_paths,
+    FakeTelemetry, TestClient, fast_test_policy, floodgate_cmd, start_test_daemon, test_paths,
     wait_for_status,
 };
 use floodgate::core::{
     HardwareTopology, HysteresisDurations, JobProvenance, MemoryPressure, PolicyConfig,
-    PressureState, PriorityClass, ProcessTreeMetrics, SlotRole, TelemetrySnapshot, ThermalState,
+    PressureState, PriorityClass, ProcessTreeMetrics, TelemetrySnapshot, ThermalState,
 };
 use floodgate::daemon::{AsyncDaemonOptions, DaemonConfig, MAX_FRAME_LEN, run_daemon_async};
 use floodgate::idle::{MockIdleTelemetry, PowerSource};
@@ -93,7 +93,6 @@ async fn async_acquire(
         command: command.to_string(),
         priority_class: PriorityClass::Normal,
         task_epoch_ms: None,
-        allow_backfill: true,
         ancestor_pids: Vec::new(),
         provenance: JobProvenance::default(),
     };
@@ -121,33 +120,25 @@ async fn advance_ticks(count: usize, step: Duration) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn paused_time_hysteresis_relaxation_starvation_trickle_and_backfill_dwell() {
+async fn paused_time_hysteresis_relaxation_and_starvation_trickle() {
     let wall_start = Instant::now();
     let tmp = TempDir::new().unwrap();
     let paths = test_paths(tmp.path());
 
-    // Real production durations: 60s relaxation, 10m starvation trickle, 4s backfill CPU dwell!
+    // Real production durations: 60s relaxation and 10m starvation trickle!
     let mut policy = PolicyConfig::default();
-    policy.sampling.warmup_ms = 0;
-    policy.hysteresis.escalate_after = HysteresisDurations {
-        elevated_ms: 0,
-        pressured_ms: 0,
-        critical_ms: 0,
-    };
+    policy.sampling.warmup = Duration::ZERO;
+    policy.hysteresis.escalate_after = HysteresisDurations::ZERO;
     policy.hysteresis.relax_after = HysteresisDurations {
-        elevated_ms: 60_000,
-        pressured_ms: 60_000,
-        critical_ms: 60_000,
+        elevated: Duration::from_secs(60),
+        pressured: Duration::from_secs(60),
+        critical: Duration::from_secs(60),
     };
-    policy.starvation.max_wait_ms = 600_000;
+    policy.starvation.max_wait = Duration::from_secs(600);
     policy.starvation.trickle_slots = 1;
-    policy.starvation.allow_in_pressured = true;
-    policy.backfill.primary_slots = 1;
-    policy.backfill.backfill_slots = 1;
-    policy.backfill.cpu_dwell_ms = 4_000;
+    policy.starvation.states = vec![PressureState::Pressured];
 
-    let mut init = FakeTelemetry::nominal_snapshot(1_000);
-    init.cpu_utilization = Some(0.90);
+    let init = FakeTelemetry::nominal_snapshot(1_000);
     let telemetry = AdvancingTelemetry::new(init, 1_000);
 
     let shutdown = CancellationToken::new();
@@ -163,59 +154,12 @@ async fn paused_time_hysteresis_relaxation_starvation_trickle_and_backfill_dwell
         },
         telemetry.clone(),
         Arc::new(MockIdleTelemetry::idle(0, PowerSource::Ac)),
-        Arc::new(NoopProcessTree),
         Arc::new(NoopSampler),
         AsyncDaemonOptions::for_test(shutdown.clone(), notify.clone(), ready_tx),
     ));
     ready_rx.await.unwrap().unwrap();
 
-    // 1. Backfill 4s CPU dwell under Normal pressure.
-    let (mut r1, _w1) = async_acquire(&paths.socket_path, 910_001, "primary-job").await;
-    assert!(matches!(
-        read_server_msg(&mut r1).await,
-        ServerMessage::Granted {
-            role: SlotRole::Primary,
-            ..
-        }
-    ));
-    let (mut r2, _w2) = async_acquire(&paths.socket_path, 910_002, "backfill-job").await;
-    assert!(matches!(
-        read_server_msg(&mut r2).await,
-        ServerMessage::Queued { .. }
-    ));
-
-    // Drop CPU below watermark (0.25) and advance 2s -> still blocked by 4s dwell.
-    telemetry.modify(|s| s.cpu_utilization = Some(0.25));
-    advance_ticks(2, Duration::from_secs(1)).await;
-    let snap: StatusSnapshot =
-        serde_json::from_str(&fs::read_to_string(&paths.status_file).unwrap()).unwrap();
-    assert_eq!(snap.heavy_slots.backfill_limit, 0);
-
-    // Advance 4 more seconds -> dwell completes and backfill slot grants!
-    advance_ticks(4, Duration::from_secs(1)).await;
-    let mut got_backfill = false;
-    for _ in 0..8 {
-        if let ServerMessage::Granted {
-            role: SlotRole::Backfill,
-            ..
-        } = read_server_msg(&mut r2).await
-        {
-            got_backfill = true;
-            break;
-        }
-    }
-    assert!(got_backfill, "expected backfill grant after 4s CPU dwell");
-    drop((r1, _w1, r2, _w2));
-    for _ in 0..20 {
-        advance_ticks(1, Duration::from_secs(1)).await;
-        let snap: StatusSnapshot =
-            serde_json::from_str(&fs::read_to_string(&paths.status_file).unwrap()).unwrap();
-        if snap.heavy_slots.active == 0 && snap.heavy_slots.queued == 0 {
-            break;
-        }
-    }
-
-    // 2. Escalate to Pressured via Serious thermal, then test 10m (600s) starvation trickle.
+    // 1. Escalate to Pressured via Serious thermal, then test 10m (600s) starvation trickle.
     telemetry.modify(|s| s.thermal_state = ThermalState::Serious);
     notify.notify_one();
     tokio::task::yield_now().await;
@@ -245,7 +189,7 @@ async fn paused_time_hysteresis_relaxation_starvation_trickle_and_backfill_dwell
     assert!(got_trickle, "expected starvation trickle grant after 600s");
     drop((r3, _w3));
 
-    // 3. Clear thermal and verify 60s single-step relaxation (Pressured -> Elevated -> Normal).
+    // 2. Clear thermal and verify 60s single-step relaxation (Pressured -> Elevated -> Normal).
     telemetry.modify(|s| s.thermal_state = ThermalState::Nominal);
     advance_ticks(30, Duration::from_secs(1)).await;
     let mid: StatusSnapshot =
@@ -283,7 +227,7 @@ async fn gcd_notify_wakes_daemon_immediately_without_waiting_for_tick() {
     let paths = test_paths(tmp.path());
 
     let mut policy = fast_test_policy(2);
-    policy.sampling.warmup_ms = 0;
+    policy.sampling.warmup = Duration::ZERO;
 
     let telemetry = AdvancingTelemetry::new(FakeTelemetry::nominal_snapshot(1_000), 1_000);
     let shutdown = CancellationToken::new();
@@ -300,7 +244,6 @@ async fn gcd_notify_wakes_daemon_immediately_without_waiting_for_tick() {
         },
         telemetry.clone(),
         Arc::new(MockIdleTelemetry::idle(0, PowerSource::Ac)),
-        Arc::new(NoopProcessTree),
         Arc::new(NoopSampler),
         AsyncDaemonOptions::for_test(shutdown.clone(), notify.clone(), ready_tx),
     ));
@@ -446,10 +389,11 @@ fn concurrent_64_clients_and_oversized_frame_isolation() {
 fn sigterm_shutdown_exits_cleanly_within_200ms_and_removes_socket_and_slot_fifos() {
     let tmp = TempDir::new().unwrap();
     let paths = test_paths(tmp.path());
-    let bin = env!("CARGO_BIN_EXE_floodgate");
+    let empty_cfg = tmp.path().join("empty-cfg");
+    fs::create_dir_all(&empty_cfg).unwrap();
 
-    let mut daemon = Command::new(bin)
-        .env_remove("FLOODGATE_ACTIVE")
+    let mut daemon = floodgate_cmd()
+        .env("XDG_CONFIG_HOME", &empty_cfg)
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),

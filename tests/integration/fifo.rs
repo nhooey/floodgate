@@ -1,5 +1,5 @@
 use crate::support::{FakeTelemetry, start_test_daemon, wait_for_status};
-use floodgate::client::{DaemonStatusRead, read_status, send_cap_update};
+use floodgate::client::{DaemonStatusRead, read_status, send_override_update};
 use nix::fcntl::{OFlag, open};
 use nix::sys::stat::Mode;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -34,8 +34,17 @@ fn jobserver_fifo_token_pool_resizes_and_recovers_leaked_tokens() {
         s.jobserver.available == 10 && s.jobserver.in_use == 0
     });
 
-    let (_, tokens) = send_cap_update(&paths.socket_path, None, Some(3), false).unwrap();
-    assert_eq!(tokens, 3);
+    let resp = send_override_update(
+        &paths.socket_path,
+        None,
+        Some(3),
+        Vec::new(),
+        Some(60_000),
+        "test".to_string(),
+        "shrink jobserver tokens".to_string(),
+    )
+    .unwrap();
+    assert_eq!(resp.jobserver_token_target, 3);
     if let DaemonStatusRead::Online(s) = read_status(&paths) {
         assert_eq!(s.jobserver.pool_size, 3);
         assert_eq!(s.jobserver.available, 3);
