@@ -1,13 +1,21 @@
-use crate::support::{FakeTelemetry, TestClient, start_test_daemon, wait_for_status};
+use crate::support::{
+    FakeTelemetry, TestClient, fast_test_policy, isolated_floodgate_cmd, isolated_program_cmd,
+    start_test_daemon, start_test_daemon_with_policy, wait_for_status,
+};
 use floodgate::config::Config;
-use floodgate::core::{PriorityClass, ShimClassifyContext, ShimDecision, classify_shim_invocation};
+use floodgate::core::{
+    DEFAULT_NIX_STORE_PREFIX, PriorityClass, ShimClassifyContext, ShimDecision,
+    classify_shim_invocation, is_nixbase32_store_path,
+};
 use floodgate::protocol::ServerMessage;
 use floodgate::shim::probe_fs_path;
+use rstest::rstest;
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
+use std::time::Duration;
 use tempfile::TempDir;
 
 #[test]
@@ -36,10 +44,9 @@ fn shim_fast_path_passthrough_skips_daemon_and_preserves_argv0() {
     let path_env = std::env::join_paths([&shim_dir, &real_dir]).unwrap();
 
     // 1. FLOODGATE_ACTIVE=1 bypasses config & daemon immediately.
-    let active_out = Command::new(&shim_link)
+    let active_out = isolated_program_cmd(&shim_link, tmp.path())
         .env("PATH", &path_env)
         .env("FLOODGATE_ACTIVE", "1")
-        .env_remove("FLOODGATE_DISABLE")
         .args(["build", "--release"])
         .output()
         .expect("run shim with FLOODGATE_ACTIVE=1");
@@ -58,9 +65,8 @@ fn shim_fast_path_passthrough_skips_daemon_and_preserves_argv0() {
     );
 
     // 2. FLOODGATE_DISABLE=1 bypasses config & daemon immediately.
-    let disabled_out = Command::new(&shim_link)
+    let disabled_out = isolated_program_cmd(&shim_link, tmp.path())
         .env("PATH", &path_env)
-        .env_remove("FLOODGATE_ACTIVE")
         .env("FLOODGATE_DISABLE", "1")
         .args(["build"])
         .output()
@@ -73,10 +79,8 @@ fn shim_fast_path_passthrough_skips_daemon_and_preserves_argv0() {
     );
 
     // 3. Non-matching subcommand passes through with zero daemon IPC (no daemon running).
-    let non_heavy_out = Command::new(bin)
+    let non_heavy_out = isolated_floodgate_cmd(tmp.path())
         .env("PATH", &path_env)
-        .env_remove("FLOODGATE_ACTIVE")
-        .env_remove("FLOODGATE_DISABLE")
         .args([
             "--config",
             cfg_path.to_str().unwrap(),
@@ -100,7 +104,7 @@ fn shim_fast_path_passthrough_skips_daemon_and_preserves_argv0() {
 
     // 4. Loop-safe PATH resolution returns exit 127 when only shims are in PATH.
     let loop_only_path = std::env::join_paths([&shim_dir]).unwrap();
-    let loop_out = Command::new(&shim_link)
+    let loop_out = isolated_program_cmd(&shim_link, tmp.path())
         .env("PATH", &loop_only_path)
         .env("FLOODGATE_ACTIVE", "1")
         .args(["--version"])
@@ -142,10 +146,8 @@ fn shim_gated_execution_acquires_slot_expands_slots_and_injects_jobserver() {
 
     // 1. Explicit `floodgate shim fakecargo -- +nightly test` gates via daemon,
     // expands ${SLOTS}, unsets CARGO_BUILD_JOBS, injects MAKEFLAGS, and appends args.
-    let cargo_out = Command::new(bin)
+    let cargo_out = isolated_floodgate_cmd(tmp.path())
         .env("PATH", &path_env)
-        .env_remove("FLOODGATE_ACTIVE")
-        .env_remove("FLOODGATE_DISABLE")
         .env_remove("MAKEFLAGS")
         .env_remove("CARGO_MAKEFLAGS")
         .env("CARGO_BUILD_JOBS", "99")
@@ -191,10 +193,8 @@ fn shim_gated_execution_acquires_slot_expands_slots_and_injects_jobserver() {
     );
 
     // 2. Flag-skipping multi-word match (`--option k v flake check`) with inject_jobserver: false.
-    let nix_out = Command::new(bin)
+    let nix_out = isolated_floodgate_cmd(tmp.path())
         .env("PATH", &path_env)
-        .env_remove("FLOODGATE_ACTIVE")
-        .env_remove("FLOODGATE_DISABLE")
         .env_remove("MAKEFLAGS")
         .env_remove("CARGO_MAKEFLAGS")
         .env("FLOODGATE_NO_TASKPOLICY", "1")
@@ -235,15 +235,13 @@ fn shim_gated_execution_acquires_slot_expands_slots_and_injects_jobserver() {
     fs::create_dir_all(&xdg_cfg_dir).unwrap();
     fs::copy(&cfg_path, xdg_cfg_dir.join("config.yaml")).unwrap();
 
-    let symlink_out = Command::new(&cargo_shim)
+    let symlink_out = isolated_program_cmd(&cargo_shim, tmp.path())
         .env("PATH", &path_env)
         .env("XDG_CONFIG_HOME", tmp.path().join("xdg"))
         .env("FLOODGATE_SOCKET", &paths.socket_path)
         .env("FLOODGATE_STATUS_FILE", &paths.status_file)
         .env("FLOODGATE_JOBSERVER_FIFO", &paths.jobserver_fifo)
         .env("FLOODGATE_NO_TASKPOLICY", "1")
-        .env_remove("FLOODGATE_ACTIVE")
-        .env_remove("FLOODGATE_DISABLE")
         .env_remove("MAKEFLAGS")
         .env_remove("CARGO_MAKEFLAGS")
         .args(["build"])
@@ -320,11 +318,8 @@ fn nix_shim_exempts_lightweight_commands_and_demotes_direnv_builds_to_bulk() {
         &["build", "--dry-run", ".#default"],
         &["flake", "check", "--dry-run"],
     ] {
-        let out = Command::new(bin)
+        let out = isolated_floodgate_cmd(tmp.path())
             .env("PATH", &path_env)
-            .env_remove("FLOODGATE_ACTIVE")
-            .env_remove("FLOODGATE_DISABLE")
-            .env_remove("FLOODGATE_CLASS")
             .args([
                 "--config",
                 cfg_path.to_str().unwrap(),
@@ -362,11 +357,8 @@ fn nix_shim_exempts_lightweight_commands_and_demotes_direnv_builds_to_bulk() {
 
     // 2. Bulk `.direnv` build queues as `batch` while an interactive PR check jumps to pos 1
     // and reports the active holder on stderr!
-    let direnv_child = Command::new(bin)
+    let direnv_child = isolated_floodgate_cmd(tmp.path())
         .env("PATH", &path_env)
-        .env_remove("FLOODGATE_ACTIVE")
-        .env_remove("FLOODGATE_DISABLE")
-        .env_remove("FLOODGATE_CLASS")
         .env("FLOODGATE_NO_TASKPOLICY", "1")
         .args([
             "--config",
@@ -395,10 +387,8 @@ fn nix_shim_exempts_lightweight_commands_and_demotes_direnv_builds_to_bulk() {
             && s.heavy_slots.queue[0].priority_class == PriorityClass::Batch
     });
 
-    let pr_check = Command::new(bin)
+    let pr_check = isolated_floodgate_cmd(tmp.path())
         .env("PATH", &path_env)
-        .env_remove("FLOODGATE_ACTIVE")
-        .env_remove("FLOODGATE_DISABLE")
         .env("FLOODGATE_CLASS", "interactive")
         .env("FLOODGATE_NO_TASKPOLICY", "1")
         .args([
@@ -452,812 +442,435 @@ fn nix_shim_exempts_lightweight_commands_and_demotes_direnv_builds_to_bulk() {
 }
 
 #[test]
-fn shim_e5_corpus_58_cases_real_filesystem_achieves_100_percent() {
+fn shim_cargo_check_bypasses_saturated_heavy_slot_via_fast_lane_and_realized_store_path_passes_through()
+ {
     let tmp = TempDir::new().unwrap();
-    let store_prefix = tmp.path().join("nix/store");
-    let repo_dir = tmp.path().join("repo");
-    let direnv_dir = repo_dir.join(".direnv");
-    fs::create_dir_all(&store_prefix).unwrap();
-    fs::create_dir_all(&direnv_dir).unwrap();
+    let tel = FakeTelemetry::nominal();
+    let mut policy = fast_test_policy(1);
+    policy.concurrency.fast_lane_max_slots = 2;
+    let (paths, handle) =
+        start_test_daemon_with_policy(&tmp, tel, policy, Duration::from_millis(25));
 
-    // Realized store paths with valid 32-char nixbase32 hashes.
-    let realized_1 = store_prefix.join("0123456789abcdfghijklmnpqrsvwxyz-devshell-env");
-    let realized_2 = store_prefix.join("1123456789abcdfghijklmnpqrsvwxyz-extra-tool");
-    let drv_path = store_prefix.join("2123456789abcdfghijklmnpqrsvwxyz-devshell.drv");
-    fs::create_dir_all(&realized_1).unwrap();
-    fs::create_dir_all(&realized_2).unwrap();
-    fs::write(&drv_path, b"Derive([])").unwrap();
+    let real_dir = tmp.path().join("real");
+    fs::create_dir_all(&real_dir).unwrap();
 
-    let drv_out_selector = format!(
-        "{}.drv^out",
-        store_prefix
-            .join("2123456789abcdfghijklmnpqrsvwxyz-devshell")
-            .display()
+    let real_cargo = real_dir.join("cargo");
+    fs::write(&real_cargo, include_str!("../fixtures/shims/fakecargo.sh")).unwrap();
+    fs::set_permissions(&real_cargo, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let real_nix = real_dir.join("nix");
+    fs::write(&real_nix, include_str!("../fixtures/shims/faketool.sh")).unwrap();
+    fs::set_permissions(&real_nix, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = std::env::join_paths([&real_dir]).unwrap();
+
+    // Saturate the single heavy slot so any heavy-gated invocation would block indefinitely.
+    let mut heavy = TestClient::connect_and_acquire(&paths.socket_path, "saturated-heavy-build");
+    assert!(matches!(heavy.next_msg(), ServerMessage::Granted { .. }));
+
+    // 1. `floodgate shim cargo -- +nightly -p app check` hits the bounded fast lane immediately!
+    let check_out = isolated_floodgate_cmd(tmp.path())
+        .env("PATH", &path_env)
+        .env("FLOODGATE_NO_TASKPOLICY", "1")
+        .args([
+            "--socket",
+            paths.socket_path.to_str().unwrap(),
+            "--status-file",
+            paths.status_file.to_str().unwrap(),
+            "--jobserver-fifo",
+            paths.jobserver_fifo.to_str().unwrap(),
+            "shim",
+            "cargo",
+            "--",
+            "+nightly",
+            "-p",
+            "app",
+            "check",
+        ])
+        .output()
+        .expect("run fast-lane cargo check shim");
+    assert!(
+        check_out.status.success(),
+        "cargo check fast-lane shim failed: {}",
+        String::from_utf8_lossy(&check_out.stderr)
+    );
+    let check_stdout = String::from_utf8_lossy(&check_out.stdout);
+    assert!(
+        check_stdout.contains("role=fast_lane"),
+        "expected role=fast_lane bypass, got: {check_stdout}"
+    );
+    assert!(
+        check_out.stderr.is_empty(),
+        "fast-lane cargo check must not print queue wait notices, got: {}",
+        String::from_utf8_lossy(&check_out.stderr)
     );
 
-    // Real symlinks: 1-hop GC root, relative symlink, symlink to .drv, 8-hop chain, 9-hop chain,
-    // dangling symlink, and 2-node symlink cycle.
-    let gc_root_1hop = direnv_dir.join("flake-profile-1");
-    symlink(&realized_1, &gc_root_1hop).unwrap();
+    // 2. End-to-end realized `/nix/store` GC-root symlink passthrough against the saturated daemon.
+    if let Some(realized_store_entry) = find_realized_nix_store_entry() {
+        let direnv_dir = tmp.path().join("repo/.direnv");
+        fs::create_dir_all(&direnv_dir).unwrap();
+        let gc_root = direnv_dir.join("flake-profile-1");
+        symlink(&realized_store_entry, &gc_root).unwrap();
+        let out_link = direnv_dir.join("flake-profile-out");
 
-    let rel_link = direnv_dir.join("rel-profile");
-    symlink(
-        "../../nix/store/0123456789abcdfghijklmnpqrsvwxyz-devshell-env",
-        &rel_link,
-    )
-    .unwrap();
-
-    let drv_link = direnv_dir.join("drv-link");
-    symlink(&drv_path, &drv_link).unwrap();
-
-    let mut prev: PathBuf = realized_1.clone();
-    for idx in (0..9).rev() {
-        let link = tmp.path().join(format!("chain-{idx}"));
-        symlink(&prev, &link).unwrap();
-        prev = link;
-    }
-    let chain_8hop = tmp.path().join("chain-1");
-    let chain_9hop = tmp.path().join("chain-0");
-
-    let dangling = direnv_dir.join("dangling");
-    symlink(
-        store_prefix.join("3123456789abcdfghijklmnpqrsvwxyz-missing"),
-        &dangling,
-    )
-    .unwrap();
-
-    let cycle_a = tmp.path().join("cycle-a");
-    let cycle_b = tmp.path().join("cycle-b");
-    symlink(&cycle_b, &cycle_a).unwrap();
-    symlink(&cycle_a, &cycle_b).unwrap();
-
-    let s = |p: &Path| p.to_string_lossy().into_owned();
-    let realized_1_s = s(&realized_1);
-    let realized_2_s = s(&realized_2);
-    let drv_s = s(&drv_path);
-    let gc_1_s = s(&gc_root_1hop);
-    let rel_s = s(&rel_link);
-    let chain_8_s = s(&chain_8hop);
-    let chain_9_s = s(&chain_9hop);
-    let dangling_s = s(&dangling);
-    let cycle_s = s(&cycle_a);
-    let direnv_out_1 = s(&direnv_dir.join("flake-profile-out-1"));
-    let direnv_out_2 = s(&direnv_dir.join("flake-profile-out-2"));
-    let direnv_out_3 = s(&direnv_dir.join("flake-profile-out-3"));
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Expected {
-        Passthrough,
-        FastLane,
-        Gate,
-    }
-
-    struct Case<'a> {
-        id: &'a str,
-        tool: &'a str,
-        args: Vec<String>,
-        expected: Expected,
-        expected_sub: Option<&'a str>,
-        direnv_ctx: bool,
-        expected_reason: Option<&'a str>,
-    }
-
-    let c = |id: &'static str,
-             tool: &'static str,
-             args: &[&str],
-             expected: Expected,
-             expected_sub: Option<&'static str>,
-             direnv_ctx: bool,
-             expected_reason: Option<&'static str>| Case {
-        id,
-        tool,
-        args: args.iter().map(|v| (*v).to_string()).collect(),
-        expected,
-        expected_sub,
-        direnv_ctx,
-        expected_reason,
-    };
-
-    let cases: Vec<Case<'_>> = vec![
-        // --- 5 nix-direnv / realized store-path GC-root passthroughs ---
-        c(
-            "direnv-realized-out-link",
-            "nix",
-            &["build", "--out-link", &direnv_out_1, &realized_1_s],
-            Expected::Passthrough,
-            Some("build"),
-            true,
-            Some("realized-store-path"),
-        ),
-        c(
-            "direnv-gc-root-1hop",
-            "nix",
-            &["build", &gc_1_s],
-            Expected::Passthrough,
-            Some("build"),
-            true,
-            Some("realized-store-path"),
-        ),
-        c(
-            "direnv-gc-root-8hop",
-            "nix",
-            &["build", &chain_8_s],
-            Expected::Passthrough,
-            Some("build"),
-            true,
-            Some("realized-store-path"),
-        ),
-        c(
-            "direnv-realized-relative-symlink",
-            "nix",
-            &["build", "--no-link", "--print-out-paths", &rel_s],
-            Expected::Passthrough,
-            Some("build"),
-            true,
-            Some("realized-store-path"),
-        ),
-        c(
-            "direnv-realized-multi-target-with-option",
-            "nix",
-            &[
-                "--option",
-                "warn-dirty",
-                "false",
+        let direnv_out = isolated_floodgate_cmd(tmp.path())
+            .env("PATH", &path_env)
+            .env("DIRENV_IN_ENVRC", "1")
+            .args([
+                "--socket",
+                paths.socket_path.to_str().unwrap(),
+                "--status-file",
+                paths.status_file.to_str().unwrap(),
+                "--jobserver-fifo",
+                paths.jobserver_fifo.to_str().unwrap(),
+                "shim",
+                "nix",
+                "--",
                 "build",
                 "--out-link",
-                &direnv_out_2,
-                &realized_1_s,
-                &realized_2_s,
-            ],
-            Expected::Passthrough,
-            Some("build"),
-            true,
-            Some("realized-store-path"),
-        ),
-        // --- 9 lightweight nix passthroughs ---
-        c(
-            "nix-eval",
-            "nix",
-            &["eval", ".#packages.aarch64-darwin.default.name"],
-            Expected::Passthrough,
-            Some("eval"),
-            false,
-            None,
-        ),
-        c(
-            "nix-fmt",
-            "nix",
-            &["fmt"],
-            Expected::Passthrough,
-            Some("fmt"),
-            false,
-            None,
-        ),
-        c(
-            "nix-flake-metadata",
-            "nix",
-            &["flake", "metadata"],
-            Expected::Passthrough,
-            Some("flake metadata"),
-            false,
-            None,
-        ),
-        c(
-            "nix-flake-show-json",
-            "nix",
-            &["flake", "show", "--json"],
-            Expected::Passthrough,
-            Some("flake show"),
-            false,
-            None,
-        ),
-        c(
-            "nix-develop-command",
-            "nix",
-            &["develop", ".#analysis", "--command", "cargo", "test"],
-            Expected::Passthrough,
-            Some("develop"),
-            false,
-            None,
-        ),
-        c(
-            "nix-develop-short-c",
-            "nix",
-            &["develop", ".#analysis", "-c", "git", "status"],
-            Expected::Passthrough,
-            Some("develop"),
-            false,
-            None,
-        ),
-        c(
-            "nix-shell-short-c",
-            "nix",
-            &["shell", "nixpkgs#jq", "-c", "jq", "."],
-            Expected::Passthrough,
-            Some("shell"),
-            false,
-            None,
-        ),
-        c(
-            "nix-run-with-extra-experimental",
-            "nix",
-            &[
-                "--extra-experimental-features",
-                "nix-command flakes",
-                "run",
-                "nixpkgs#hello",
-                "--",
-                "--version",
-            ],
-            Expected::Passthrough,
-            Some("run"),
-            false,
-            None,
-        ),
-        c(
-            "nix-build-dry-run",
-            "nix",
-            &["build", "--dry-run", ".#default"],
-            Expected::Passthrough,
-            Some("build"),
-            false,
-            None,
-        ),
-        // --- 5 cargo fast-lane + passthrough ---
-        c(
-            "cargo-nightly-pkg-check",
-            "cargo",
-            &["+nightly", "-p", "foo", "check"],
-            Expected::FastLane,
-            Some("check"),
-            false,
-            None,
-        ),
-        c(
-            "cargo-check-all-targets",
-            "cargo",
-            &["check", "--all-targets"],
-            Expected::FastLane,
-            Some("check"),
-            false,
-            None,
-        ),
-        c(
-            "cargo-manifest-target-dir-check",
-            "cargo",
-            &[
-                "--manifest-path",
-                "Cargo.toml",
-                "--target-dir",
-                "target/x",
-                "check",
-            ],
-            Expected::FastLane,
-            Some("check"),
-            false,
-            None,
-        ),
-        c(
-            "cargo-metadata",
-            "cargo",
-            &["metadata", "--format-version", "1"],
-            Expected::Passthrough,
-            Some("metadata"),
-            false,
-            None,
-        ),
-        c(
-            "cargo-version",
-            "cargo",
-            &["--version"],
-            Expected::Passthrough,
-            None,
-            false,
-            None,
-        ),
-        // --- 2 npm passthroughs ---
-        c(
-            "npm-version",
-            "npm",
-            &["--version"],
-            Expected::Passthrough,
-            None,
-            false,
-            None,
-        ),
-        c(
-            "npm-ls",
-            "npm",
-            &["ls", "--depth=0"],
-            Expected::Passthrough,
-            Some("ls"),
-            false,
-            None,
-        ),
-        // --- 2 pnpm passthroughs ---
-        c(
-            "pnpm-version",
-            "pnpm",
-            &["--version"],
-            Expected::Passthrough,
-            None,
-            false,
-            None,
-        ),
-        c(
-            "pnpm-outdated",
-            "pnpm",
-            &["outdated"],
-            Expected::Passthrough,
-            Some("outdated"),
-            false,
-            None,
-        ),
-        // --- 1 nix-build passthrough ---
-        c(
-            "nix-build-dry-run",
-            "nix-build",
-            &["--dry-run", "default.nix"],
-            Expected::Passthrough,
-            Some("default.nix"),
-            false,
-            None,
-        ),
-        // --- 2 make passthroughs ---
-        c(
-            "make-n",
-            "make",
-            &["-n", "all"],
-            Expected::Passthrough,
-            Some("all"),
-            false,
-            None,
-        ),
-        c(
-            "make-dry-run",
-            "make",
-            &["--dry-run", "test"],
-            Expected::Passthrough,
-            Some("test"),
-            false,
-            None,
-        ),
-        // --- 2 pytest passthroughs ---
-        c(
-            "pytest-collect-only",
-            "pytest",
-            &["--collect-only", "tests/"],
-            Expected::Passthrough,
-            Some("tests/"),
-            false,
-            None,
-        ),
-        c(
-            "pytest-version",
-            "pytest",
-            &["--version"],
-            Expected::Passthrough,
-            None,
-            false,
-            None,
-        ),
-        // --- 2 nix former false-passthroughs ---
-        c(
-            "nix-log-format-max-jobs-build",
-            "nix",
-            &["--log-format", "bar", "--max-jobs", "4", "build", ".#pkg"],
-            Expected::Gate,
-            Some("build"),
-            false,
-            None,
-        ),
-        c(
-            "nix-eval-store-build",
-            "nix",
-            &["--eval-store", "auto", "build", ".#pkg"],
-            Expected::Gate,
-            Some("build"),
-            false,
-            None,
-        ),
-        // --- 12 nix realized-passthrough rejection / edge cases ---
-        c(
-            "nix-build-drv",
-            "nix",
-            &["build", &drv_s],
-            Expected::Gate,
-            Some("build"),
-            true,
-            None,
-        ),
-        c(
-            "nix-build-drv-out-selector",
-            "nix",
-            &["build", &drv_out_selector],
-            Expected::Gate,
-            Some("build"),
-            true,
-            None,
-        ),
-        c(
-            "nix-build-rebuild-flag",
-            "nix",
-            &["build", "--rebuild", &realized_1_s],
-            Expected::Gate,
-            Some("build"),
-            true,
-            None,
-        ),
-        c(
-            "nix-build-expr-flag",
-            "nix",
-            &["build", "--expr", "1", &realized_1_s],
-            Expected::Gate,
-            Some("build"),
-            false,
-            None,
-        ),
-        c(
-            "nix-build-short-e-flag",
-            "nix",
-            &["build", "-e", "1", &realized_1_s],
-            Expected::Gate,
-            Some("build"),
-            false,
-            None,
-        ),
-        c(
-            "nix-build-short-f-flag",
-            "nix",
-            &["build", "-f", "default.nix", &realized_1_s],
-            Expected::Gate,
-            Some("build"),
-            false,
-            None,
-        ),
-        c(
-            "nix-build-file-flag",
-            "nix",
-            &["build", "--file", "default.nix", &realized_1_s],
-            Expected::Gate,
-            Some("build"),
-            false,
-            None,
-        ),
-        c(
-            "nix-build-arg-flag",
-            "nix",
-            &["build", "--arg", "x", "1", &realized_1_s],
-            Expected::Gate,
-            Some("build"),
-            false,
-            None,
-        ),
-        c(
-            "nix-build-argstr-flag",
-            "nix",
-            &["build", "--argstr", "x", "foo", &realized_1_s],
-            Expected::Gate,
-            Some("build"),
-            false,
-            None,
-        ),
-        c(
-            "nix-build-override-input-flag",
-            "nix",
-            &[
-                "build",
-                "--override-input",
-                "nixpkgs",
-                "/tmp",
-                &realized_1_s,
-            ],
-            Expected::Gate,
-            Some("build"),
-            false,
-            None,
-        ),
-        c(
-            "nix-build-dangling-symlink",
-            "nix",
-            &["build", &dangling_s],
-            Expected::Gate,
-            Some("build"),
-            true,
-            None,
-        ),
-        c(
-            "nix-build-9hop-symlink",
-            "nix",
-            &["build", &chain_9_s],
-            Expected::Gate,
-            Some("build"),
-            true,
-            None,
-        ),
-        // --- 5 nix heavy / cycle / empty / direnv / double-dash ---
-        c(
-            "nix-build-symlink-cycle",
-            "nix",
-            &["build", &cycle_s],
-            Expected::Gate,
-            Some("build"),
-            true,
-            None,
-        ),
-        c(
-            "nix-build-empty",
-            "nix",
-            &["build"],
-            Expected::Gate,
-            Some("build"),
-            false,
-            None,
-        ),
-        c(
-            "nix-build-direnv-flake-ref",
-            "nix",
-            &["build", "--out-link", &direnv_out_3, ".#devShells"],
-            Expected::Gate,
-            Some("build"),
-            true,
-            None,
-        ),
-        c(
-            "nix-build-ddash-dry-run",
-            "nix",
-            &["build", ".#default", "--", "--dry-run"],
-            Expected::Gate,
-            Some("build"),
-            false,
-            None,
-        ),
-        c(
-            "nix-option-flake-check",
-            "nix",
-            &["--option", "warn-dirty", "false", "flake", "check"],
-            Expected::Gate,
-            Some("flake check"),
-            false,
-            None,
-        ),
-        // --- 3 cargo heavy builds ---
-        c(
-            "cargo-nightly-pkg-build",
-            "cargo",
-            &["+nightly", "-p", "foo", "build", "--release"],
-            Expected::Gate,
-            Some("build"),
-            false,
-            None,
-        ),
-        c(
-            "cargo-test-lib",
-            "cargo",
-            &["test", "--lib"],
-            Expected::Gate,
-            Some("test"),
-            false,
-            None,
-        ),
-        c(
-            "cargo-nextest-run",
-            "cargo",
-            &["nextest", "run"],
-            Expected::Gate,
-            Some("nextest run"),
-            false,
-            None,
-        ),
-        // --- 2 npm heavy builds ---
-        c(
-            "npm-prefix-run-build",
-            "npm",
-            &["--prefix", "web", "run", "build"],
-            Expected::Gate,
-            Some("run build"),
-            false,
-            None,
-        ),
-        c(
-            "npm-dash-c-test",
-            "npm",
-            &["-C", "app", "test"],
-            Expected::Gate,
-            Some("test"),
-            false,
-            None,
-        ),
-        // --- 2 pnpm heavy builds ---
-        c(
-            "pnpm-filter-build",
-            "pnpm",
-            &["--filter", "app", "build"],
-            Expected::Gate,
-            Some("build"),
-            false,
-            None,
-        ),
-        c(
-            "pnpm-short-f-dir-run-typecheck",
-            "pnpm",
-            &["-F", "core", "--dir", "packages", "run", "typecheck"],
-            Expected::Gate,
-            Some("run typecheck"),
-            false,
-            None,
-        ),
-        // --- 1 nix-build heavy ---
-        c(
-            "nix-build-option-default",
-            "nix-build",
-            &["--option", "warn-dirty", "false", "default.nix"],
-            Expected::Gate,
-            Some("default.nix"),
-            false,
-            None,
-        ),
-        // --- 2 make heavy ---
-        c(
-            "make-dash-c-all",
-            "make",
-            &["-C", "sub", "all"],
-            Expected::Gate,
-            Some("all"),
-            false,
-            None,
-        ),
-        c(
-            "make-dash-f-build",
-            "make",
-            &["-f", "Makefile.prod", "build"],
-            Expected::Gate,
-            Some("build"),
-            false,
-            None,
-        ),
-        // --- 1 pytest heavy ---
-        c(
-            "pytest-k-smoke",
-            "pytest",
-            &["-k", "smoke", "tests/"],
-            Expected::Gate,
-            Some("tests/"),
-            false,
-            None,
-        ),
-    ];
+                out_link.to_str().unwrap(),
+                gc_root.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run realized store-path nix build shim");
+        assert!(
+            direnv_out.status.success(),
+            "realized store-path passthrough failed: {}",
+            String::from_utf8_lossy(&direnv_out.stderr)
+        );
+        assert!(
+            direnv_out.stderr.is_empty(),
+            "realized store-path passthrough must not wait on daemon, got stderr: {}",
+            String::from_utf8_lossy(&direnv_out.stderr)
+        );
+        let direnv_stdout = String::from_utf8_lossy(&direnv_out.stdout);
+        assert!(
+            direnv_stdout.contains("active=unset"),
+            "realized store-path must pass through without FLOODGATE_ACTIVE, got: {direnv_stdout}"
+        );
+    }
 
-    assert_eq!(cases.len(), 58, "E5 corpus must contain exactly 58 cases");
+    drop(heavy);
+    handle.stop().unwrap();
+}
 
+fn find_realized_nix_store_entry() -> Option<PathBuf> {
+    let entries = fs::read_dir(DEFAULT_NIX_STORE_PREFIX).ok()?;
+    for entry in entries.flatten().take(256) {
+        let path = entry.path();
+        if path
+            .to_str()
+            .is_some_and(|s| is_nixbase32_store_path(s) && !s.ends_with(".drv"))
+            && path.exists()
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Expected {
+    Passthrough,
+    FastLane,
+    Gate,
+}
+
+struct E5CorpusFixtures {
+    _tmp: TempDir,
+    store_prefix: PathBuf,
+    repo_dir: PathBuf,
+    realized_1: String,
+    realized_2: String,
+    drv: String,
+    drv_out: String,
+    gc_1: String,
+    rel: String,
+    drv_link: PathBuf,
+    chain_8: String,
+    chain_9: String,
+    dangling: String,
+    cycle: String,
+    direnv_out_1: String,
+    direnv_out_2: String,
+    direnv_out_3: String,
+}
+
+impl E5CorpusFixtures {
+    fn new() -> Self {
+        let tmp = TempDir::new().unwrap();
+        let store_prefix = tmp.path().join("nix/store");
+        let repo_dir = tmp.path().join("repo");
+        let direnv_dir = repo_dir.join(".direnv");
+        fs::create_dir_all(&store_prefix).unwrap();
+        fs::create_dir_all(&direnv_dir).unwrap();
+
+        let realized_1 = store_prefix.join("0123456789abcdfghijklmnpqrsvwxyz-devshell-env");
+        let realized_2 = store_prefix.join("1123456789abcdfghijklmnpqrsvwxyz-extra-tool");
+        let drv_path = store_prefix.join("2123456789abcdfghijklmnpqrsvwxyz-devshell.drv");
+        fs::create_dir_all(&realized_1).unwrap();
+        fs::create_dir_all(&realized_2).unwrap();
+        fs::write(&drv_path, b"Derive([])").unwrap();
+
+        let drv_out = format!(
+            "{}.drv^out",
+            store_prefix
+                .join("2123456789abcdfghijklmnpqrsvwxyz-devshell")
+                .display()
+        );
+
+        let gc_root_1hop = direnv_dir.join("flake-profile-1");
+        symlink(&realized_1, &gc_root_1hop).unwrap();
+
+        let rel_link = direnv_dir.join("rel-profile");
+        symlink(
+            "../../nix/store/0123456789abcdfghijklmnpqrsvwxyz-devshell-env",
+            &rel_link,
+        )
+        .unwrap();
+
+        let drv_link = direnv_dir.join("drv-link");
+        symlink(&drv_path, &drv_link).unwrap();
+
+        let mut prev: PathBuf = realized_1.clone();
+        for idx in (0..9).rev() {
+            let link = tmp.path().join(format!("chain-{idx}"));
+            symlink(&prev, &link).unwrap();
+            prev = link;
+        }
+        let chain_8hop = tmp.path().join("chain-1");
+        let chain_9hop = tmp.path().join("chain-0");
+
+        let dangling = direnv_dir.join("dangling");
+        symlink(
+            store_prefix.join("3123456789abcdfghijklmnpqrsvwxyz-missing"),
+            &dangling,
+        )
+        .unwrap();
+
+        let cycle_a = tmp.path().join("cycle-a");
+        let cycle_b = tmp.path().join("cycle-b");
+        symlink(&cycle_b, &cycle_a).unwrap();
+        symlink(&cycle_a, &cycle_b).unwrap();
+
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        Self {
+            _tmp: tmp,
+            store_prefix,
+            repo_dir,
+            realized_1: s(&realized_1),
+            realized_2: s(&realized_2),
+            drv: s(&drv_path),
+            drv_out,
+            gc_1: s(&gc_root_1hop),
+            rel: s(&rel_link),
+            drv_link,
+            chain_8: s(&chain_8hop),
+            chain_9: s(&chain_9hop),
+            dangling: s(&dangling),
+            cycle: s(&cycle_a),
+            direnv_out_1: s(&direnv_dir.join("flake-profile-out-1")),
+            direnv_out_2: s(&direnv_dir.join("flake-profile-out-2")),
+            direnv_out_3: s(&direnv_dir.join("flake-profile-out-3")),
+        }
+    }
+
+    fn expand_arg(&self, token: &str) -> OsString {
+        let resolved = match token {
+            "{realized_1}" => &self.realized_1,
+            "{realized_2}" => &self.realized_2,
+            "{drv}" => &self.drv,
+            "{drv_out}" => &self.drv_out,
+            "{gc_1}" => &self.gc_1,
+            "{rel}" => &self.rel,
+            "{chain_8}" => &self.chain_8,
+            "{chain_9}" => &self.chain_9,
+            "{dangling}" => &self.dangling,
+            "{cycle}" => &self.cycle,
+            "{direnv_out_1}" => &self.direnv_out_1,
+            "{direnv_out_2}" => &self.direnv_out_2,
+            "{direnv_out_3}" => &self.direnv_out_3,
+            other => other,
+        };
+        OsString::from(resolved)
+    }
+}
+
+#[rstest]
+// --- 5 nix-direnv / realized store-path GC-root passthroughs ---
+#[case::direnv_realized_out_link("nix", &["build", "--out-link", "{direnv_out_1}", "{realized_1}"], Expected::Passthrough, Some("build"), true, Some("realized-store-path"), PriorityClass::Normal)]
+#[case::direnv_gc_root_1hop("nix", &["build", "{gc_1}"], Expected::Passthrough, Some("build"), true, Some("realized-store-path"), PriorityClass::Normal)]
+#[case::direnv_gc_root_8hop("nix", &["build", "{chain_8}"], Expected::Passthrough, Some("build"), true, Some("realized-store-path"), PriorityClass::Normal)]
+#[case::direnv_realized_relative_symlink("nix", &["build", "--no-link", "--print-out-paths", "{rel}"], Expected::Passthrough, Some("build"), true, Some("realized-store-path"), PriorityClass::Normal)]
+#[case::direnv_realized_multi_target_with_option("nix", &["--option", "warn-dirty", "false", "build", "--out-link", "{direnv_out_2}", "{realized_1}", "{realized_2}"], Expected::Passthrough, Some("build"), true, Some("realized-store-path"), PriorityClass::Normal)]
+// --- 9 lightweight nix passthroughs ---
+#[case::nix_eval("nix", &["eval", ".#packages.aarch64-darwin.default.name"], Expected::Passthrough, Some("eval"), false, None, PriorityClass::Normal)]
+#[case::nix_fmt("nix", &["fmt"], Expected::Passthrough, Some("fmt"), false, None, PriorityClass::Normal)]
+#[case::nix_flake_metadata("nix", &["flake", "metadata"], Expected::Passthrough, Some("flake metadata"), false, None, PriorityClass::Normal)]
+#[case::nix_flake_show_json("nix", &["flake", "show", "--json"], Expected::Passthrough, Some("flake show"), false, None, PriorityClass::Normal)]
+#[case::nix_develop_command("nix", &["develop", ".#analysis", "--command", "cargo", "test"], Expected::Passthrough, Some("develop"), false, None, PriorityClass::Normal)]
+#[case::nix_develop_short_c("nix", &["develop", ".#analysis", "-c", "git", "status"], Expected::Passthrough, Some("develop"), false, None, PriorityClass::Normal)]
+#[case::nix_shell_short_c("nix", &["shell", "nixpkgs#jq", "-c", "jq", "."], Expected::Passthrough, Some("shell"), false, None, PriorityClass::Normal)]
+#[case::nix_run_with_extra_experimental("nix", &["--extra-experimental-features", "nix-command flakes", "run", "nixpkgs#hello", "--", "--version"], Expected::Passthrough, Some("run"), false, None, PriorityClass::Normal)]
+#[case::nix_build_dry_run("nix", &["build", "--dry-run", ".#default"], Expected::Passthrough, Some("build"), false, None, PriorityClass::Normal)]
+// --- 5 cargo fast-lane + passthrough ---
+#[case::cargo_nightly_pkg_check("cargo", &["+nightly", "-p", "foo", "check"], Expected::FastLane, Some("check"), false, None, PriorityClass::Normal)]
+#[case::cargo_check_all_targets("cargo", &["check", "--all-targets"], Expected::FastLane, Some("check"), false, None, PriorityClass::Normal)]
+#[case::cargo_manifest_target_dir_check("cargo", &["--manifest-path", "Cargo.toml", "--target-dir", "target/x", "check"], Expected::FastLane, Some("check"), false, None, PriorityClass::Normal)]
+#[case::cargo_metadata("cargo", &["metadata", "--format-version", "1"], Expected::Passthrough, Some("metadata"), false, None, PriorityClass::Normal)]
+#[case::cargo_version("cargo", &["--version"], Expected::Passthrough, None, false, None, PriorityClass::Normal)]
+// --- 2 npm passthroughs ---
+#[case::npm_version("npm", &["--version"], Expected::Passthrough, None, false, None, PriorityClass::Normal)]
+#[case::npm_ls("npm", &["ls", "--depth=0"], Expected::Passthrough, Some("ls"), false, None, PriorityClass::Normal)]
+// --- 2 pnpm passthroughs ---
+#[case::pnpm_version("pnpm", &["--version"], Expected::Passthrough, None, false, None, PriorityClass::Normal)]
+#[case::pnpm_outdated("pnpm", &["outdated"], Expected::Passthrough, Some("outdated"), false, None, PriorityClass::Normal)]
+// --- 1 nix-build passthrough ---
+#[case::nix_build_dry_run_legacy("nix-build", &["--dry-run", "default.nix"], Expected::Passthrough, Some("default.nix"), false, None, PriorityClass::Normal)]
+// --- 2 make passthroughs ---
+#[case::make_n("make", &["-n", "all"], Expected::Passthrough, Some("all"), false, None, PriorityClass::Normal)]
+#[case::make_dry_run("make", &["--dry-run", "test"], Expected::Passthrough, Some("test"), false, None, PriorityClass::Normal)]
+// --- 2 pytest passthroughs ---
+#[case::pytest_collect_only("pytest", &["--collect-only", "tests/"], Expected::Passthrough, Some("tests/"), false, None, PriorityClass::Normal)]
+#[case::pytest_version("pytest", &["--version"], Expected::Passthrough, None, false, None, PriorityClass::Normal)]
+// --- 2 nix former false-passthroughs ---
+#[case::nix_log_format_max_jobs_build("nix", &["--log-format", "bar", "--max-jobs", "4", "build", ".#pkg"], Expected::Gate, Some("build"), false, None, PriorityClass::Normal)]
+#[case::nix_eval_store_build("nix", &["--eval-store", "auto", "build", ".#pkg"], Expected::Gate, Some("build"), false, None, PriorityClass::Normal)]
+// --- 12 nix realized-passthrough rejection / edge cases ---
+#[case::nix_build_drv("nix", &["build", "{drv}"], Expected::Gate, Some("build"), true, None, PriorityClass::Batch)]
+#[case::nix_build_drv_out_selector("nix", &["build", "{drv_out}"], Expected::Gate, Some("build"), true, None, PriorityClass::Batch)]
+#[case::nix_build_rebuild_flag("nix", &["build", "--rebuild", "{realized_1}"], Expected::Gate, Some("build"), true, None, PriorityClass::Batch)]
+#[case::nix_build_expr_flag("nix", &["build", "--expr", "1", "{realized_1}"], Expected::Gate, Some("build"), false, None, PriorityClass::Normal)]
+#[case::nix_build_short_e_flag("nix", &["build", "-e", "1", "{realized_1}"], Expected::Gate, Some("build"), false, None, PriorityClass::Normal)]
+#[case::nix_build_short_f_flag("nix", &["build", "-f", "default.nix", "{realized_1}"], Expected::Gate, Some("build"), false, None, PriorityClass::Normal)]
+#[case::nix_build_file_flag("nix", &["build", "--file", "default.nix", "{realized_1}"], Expected::Gate, Some("build"), false, None, PriorityClass::Normal)]
+#[case::nix_build_arg_flag("nix", &["build", "--arg", "x", "1", "{realized_1}"], Expected::Gate, Some("build"), false, None, PriorityClass::Normal)]
+#[case::nix_build_argstr_flag("nix", &["build", "--argstr", "x", "foo", "{realized_1}"], Expected::Gate, Some("build"), false, None, PriorityClass::Normal)]
+#[case::nix_build_override_input_flag("nix", &["build", "--override-input", "nixpkgs", "/tmp", "{realized_1}"], Expected::Gate, Some("build"), false, None, PriorityClass::Normal)]
+#[case::nix_build_dangling_symlink("nix", &["build", "{dangling}"], Expected::Gate, Some("build"), true, None, PriorityClass::Batch)]
+#[case::nix_build_9hop_symlink("nix", &["build", "{chain_9}"], Expected::Gate, Some("build"), true, None, PriorityClass::Batch)]
+// --- 5 nix heavy / cycle / empty / direnv / double-dash ---
+#[case::nix_build_symlink_cycle("nix", &["build", "{cycle}"], Expected::Gate, Some("build"), true, None, PriorityClass::Batch)]
+#[case::nix_build_empty("nix", &["build"], Expected::Gate, Some("build"), false, None, PriorityClass::Normal)]
+#[case::nix_build_direnv_flake_ref("nix", &["build", "--out-link", "{direnv_out_3}", ".#devShells"], Expected::Gate, Some("build"), true, None, PriorityClass::Batch)]
+#[case::nix_build_ddash_dry_run("nix", &["build", ".#default", "--", "--dry-run"], Expected::Gate, Some("build"), false, None, PriorityClass::Normal)]
+#[case::nix_option_flake_check("nix", &["--option", "warn-dirty", "false", "flake", "check"], Expected::Gate, Some("flake check"), false, None, PriorityClass::Normal)]
+// --- 3 cargo heavy builds ---
+#[case::cargo_nightly_pkg_build("cargo", &["+nightly", "-p", "foo", "build", "--release"], Expected::Gate, Some("build"), false, None, PriorityClass::Normal)]
+#[case::cargo_test_lib("cargo", &["test", "--lib"], Expected::Gate, Some("test"), false, None, PriorityClass::Normal)]
+#[case::cargo_nextest_run("cargo", &["nextest", "run"], Expected::Gate, Some("nextest run"), false, None, PriorityClass::Normal)]
+// --- 2 npm heavy builds ---
+#[case::npm_prefix_run_build("npm", &["--prefix", "web", "run", "build"], Expected::Gate, Some("run build"), false, None, PriorityClass::Normal)]
+#[case::npm_dash_c_test("npm", &["-C", "app", "test"], Expected::Gate, Some("test"), false, None, PriorityClass::Normal)]
+// --- 2 pnpm heavy builds ---
+#[case::pnpm_filter_build("pnpm", &["--filter", "app", "build"], Expected::Gate, Some("build"), false, None, PriorityClass::Normal)]
+#[case::pnpm_short_f_dir_run_typecheck("pnpm", &["-F", "core", "--dir", "packages", "run", "typecheck"], Expected::Gate, Some("run typecheck"), false, None, PriorityClass::Normal)]
+// --- 1 nix-build heavy ---
+#[case::nix_build_option_default("nix-build", &["--option", "warn-dirty", "false", "default.nix"], Expected::Gate, Some("default.nix"), false, None, PriorityClass::Normal)]
+// --- 2 make heavy ---
+#[case::make_dash_c_all("make", &["-C", "sub", "all"], Expected::Gate, Some("all"), false, None, PriorityClass::Normal)]
+#[case::make_dash_f_build("make", &["-f", "Makefile.prod", "build"], Expected::Gate, Some("build"), false, None, PriorityClass::Normal)]
+// --- 1 pytest heavy ---
+#[case::pytest_k_smoke("pytest", &["-k", "smoke", "tests/"], Expected::Gate, Some("tests/"), false, None, PriorityClass::Normal)]
+fn shim_e5_corpus_case(
+    #[case] tool: &str,
+    #[case] raw_args: &[&str],
+    #[case] expected: Expected,
+    #[case] expected_sub: Option<&str>,
+    #[case] direnv_ctx: bool,
+    #[case] expected_reason: Option<&str>,
+    #[case] expected_priority: PriorityClass,
+) {
+    let fixtures = E5CorpusFixtures::new();
     let cfg = Config::default();
+    let rule = cfg
+        .shims
+        .get(tool)
+        .unwrap_or_else(|| panic!("missing default shim rule for {tool}"));
+
     let no_env = |_: &str| false;
     let direnv_env = |k: &str| k == "DIRENV_IN_ENVRC";
     let direnv_ancestors = vec!["nix".to_string(), "direnv".to_string()];
 
-    let mut exact = 0usize;
-    let mut pass_or_fast = 0usize;
-    let mut gate_count = 0usize;
-    let mut false_heavy = 0usize;
-    let mut false_passthrough = 0usize;
-    let mut direnv_stalls = 0usize;
+    let os_args: Vec<OsString> = raw_args.iter().map(|a| fixtures.expand_arg(a)).collect();
+    let ctx = ShimClassifyContext {
+        env_class: None,
+        env_present: if direnv_ctx { &direnv_env } else { &no_env },
+        ancestors: if direnv_ctx { &direnv_ancestors } else { &[] },
+        is_interactive_tty: false,
+        cwd: Some(&fixtures.repo_dir),
+        probe_path: &probe_fs_path,
+        nix_store_prefix: &fixtures.store_prefix,
+    };
 
-    for case in &cases {
-        let rule = cfg
-            .shims
-            .get(case.tool)
-            .unwrap_or_else(|| panic!("missing default shim rule for {}", case.tool));
-        let os_args: Vec<OsString> = case.args.iter().map(OsString::from).collect();
-        let ctx = ShimClassifyContext {
-            env_class: None,
-            env_present: if case.direnv_ctx {
-                &direnv_env
-            } else {
-                &no_env
-            },
-            ancestors: if case.direnv_ctx {
-                &direnv_ancestors
-            } else {
-                &[]
-            },
-            is_interactive_tty: false,
-            cwd: Some(&repo_dir),
-            probe_path: &probe_fs_path,
-            nix_store_prefix: &store_prefix,
-        };
+    let res = classify_shim_invocation(tool, &os_args, rule, &ctx);
+    let actual = match &res.decision {
+        ShimDecision::Passthrough => Expected::Passthrough,
+        ShimDecision::FastLane => Expected::FastLane,
+        ShimDecision::Gate(_) => Expected::Gate,
+    };
 
-        let res = classify_shim_invocation(case.tool, &os_args, rule, &ctx);
-        let actual = match &res.decision {
-            ShimDecision::Passthrough => Expected::Passthrough,
-            ShimDecision::FastLane => Expected::FastLane,
-            ShimDecision::Gate(_) => Expected::Gate,
-        };
-
-        match case.expected {
-            Expected::Passthrough | Expected::FastLane => {
-                pass_or_fast += 1;
-                if actual == Expected::Gate {
-                    false_heavy += 1;
-                    if case.direnv_ctx {
-                        direnv_stalls += 1;
-                    }
-                }
-            }
-            Expected::Gate => {
-                gate_count += 1;
-                if actual != Expected::Gate {
-                    false_passthrough += 1;
-                }
-            }
-        }
-
-        if actual == case.expected
-            && res.subcommand.as_deref() == case.expected_sub
-            && case
-                .expected_reason
-                .is_none_or(|reason| res.reason == reason)
-        {
-            exact += 1;
-        } else {
-            panic!(
-                "case {} ({} {}) mismatch: expected {:?} sub={:?} reason={:?}, got {:?} sub={:?} reason={:?}",
-                case.id,
-                case.tool,
-                case.args.join(" "),
-                case.expected,
-                case.expected_sub,
-                case.expected_reason,
-                res.decision,
-                res.subcommand,
-                res.reason
-            );
-        }
-
-        // Verify unbuilt .direnv evaluation is still demoted to Batch while realized GC-root
-        // passthroughs are never demoted.
-        if case.id == "nix-build-direnv-flake-ref" {
-            assert_eq!(res.priority, PriorityClass::Batch);
-        }
-        if case.expected_reason == Some("realized-store-path") {
-            assert_eq!(res.priority, PriorityClass::Normal);
-        }
+    assert_eq!(
+        actual,
+        expected,
+        "decision mismatch for `{tool} {}` (got {:?}, reason={})",
+        raw_args.join(" "),
+        res.decision,
+        res.reason
+    );
+    assert_eq!(
+        res.subcommand.as_deref(),
+        expected_sub,
+        "subcommand mismatch for `{tool} {}`",
+        raw_args.join(" ")
+    );
+    if let Some(reason) = expected_reason {
+        assert_eq!(res.reason, reason);
     }
+    assert_eq!(
+        res.priority,
+        expected_priority,
+        "priority mismatch for `{tool} {}`",
+        raw_args.join(" ")
+    );
+}
 
-    assert_eq!(pass_or_fast, 28);
-    assert_eq!(gate_count, 30);
-    assert_eq!(exact, 58);
-    assert_eq!(false_heavy, 0);
-    assert_eq!(false_passthrough, 0);
-    assert_eq!(direnv_stalls, 0);
-
-    // Extra boundary check: symlink pointing to a `.drv` file and mixed realized + flake ref stay gated.
+#[test]
+fn shim_e5_corpus_boundary_checks_drv_symlink_and_mixed_targets_stay_gated() {
+    let fixtures = E5CorpusFixtures::new();
+    let cfg = Config::default();
     let nix_rule = &cfg.shims["nix"];
+    let direnv_env = |k: &str| k == "DIRENV_IN_ENVRC";
+    let direnv_ancestors = vec!["nix".to_string(), "direnv".to_string()];
     let ctx_direnv = ShimClassifyContext {
         env_class: None,
         env_present: &direnv_env,
         ancestors: &direnv_ancestors,
         is_interactive_tty: false,
-        cwd: Some(&repo_dir),
+        cwd: Some(&fixtures.repo_dir),
         probe_path: &probe_fs_path,
-        nix_store_prefix: &store_prefix,
+        nix_store_prefix: &fixtures.store_prefix,
     };
+
     let drv_link_res = classify_shim_invocation(
         "nix",
-        &[OsString::from("build"), OsString::from(&drv_link)],
+        &[OsString::from("build"), OsString::from(&fixtures.drv_link)],
         nix_rule,
         &ctx_direnv,
     );
     assert!(matches!(drv_link_res.decision, ShimDecision::Gate(_)));
+    assert_eq!(drv_link_res.priority, PriorityClass::Batch);
 
     let mixed_res = classify_shim_invocation(
         "nix",
         &[
             OsString::from("build"),
-            OsString::from(&realized_1),
+            OsString::from(&fixtures.realized_1),
             OsString::from(".#pkg"),
         ],
         nix_rule,
         &ctx_direnv,
     );
     assert!(matches!(mixed_res.decision, ShimDecision::Gate(_)));
+    assert_eq!(mixed_res.priority, PriorityClass::Batch);
 }

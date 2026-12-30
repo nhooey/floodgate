@@ -1,5 +1,6 @@
 use crate::support::{
-    FakeTelemetry, TestClient, fast_test_policy, floodgate_cmd, test_paths, wait_for_status,
+    FakeTelemetry, TestClient, fast_test_policy, isolated_floodgate_cmd, test_paths,
+    wait_for_status,
 };
 use floodgate::client::{DaemonStatusRead, EX_TEMPFAIL, format_status};
 use floodgate::core::{PressureState, ThermalState};
@@ -31,7 +32,7 @@ fn idle_class_try_admits_and_denies_all_gates_with_single_flight() {
             .expect("daemon should start");
 
     let run_idle = |extra_args: &[&str], cmd: &[&str]| {
-        let mut c = floodgate_cmd();
+        let mut c = isolated_floodgate_cmd(tmp.path());
         c.args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -147,7 +148,7 @@ fn idle_class_try_admits_and_denies_all_gates_with_single_flight() {
 
     // 7. Single-flight exclusive idle lock + SIGKILL immediate release.
     idle_telemetry.set_power_source(PowerSource::Ac);
-    let mut first_idle = floodgate_cmd()
+    let mut first_idle = isolated_floodgate_cmd(tmp.path())
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -209,7 +210,7 @@ fn idle_class_try_fails_closed_when_daemon_offline() {
     let tmp = TempDir::new().unwrap();
     let missing_sock = tmp.path().join("missing.sock");
 
-    let out = floodgate_cmd()
+    let out = isolated_floodgate_cmd(tmp.path())
         .args([
             "--socket",
             missing_sock.to_str().unwrap(),
@@ -230,7 +231,7 @@ fn idle_class_try_fails_closed_when_daemon_offline() {
     assert_eq!(out.status.code(), Some(EX_TEMPFAIL));
     assert!(out.stdout.is_empty());
 
-    let out_zero = floodgate_cmd()
+    let out_zero = isolated_floodgate_cmd(tmp.path())
         .args([
             "--socket",
             missing_sock.to_str().unwrap(),

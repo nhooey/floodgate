@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - simplification-and-config-goal
   - shim-classification-goal

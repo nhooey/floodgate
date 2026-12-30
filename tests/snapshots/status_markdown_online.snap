@@ -1,0 +1,34 @@
+---
+source: tests/sim/snapshots.rs
+expression: rendered
+---
+| Metric | Value |
+| --- | --- |
+| State | online |
+| PID | 4242 |
+| Pressure | normal (kernel 1 [normal], avail 68%) |
+| Paging | swap-in 0.0 MiB/s, swap-out 0.0 MiB/s |
+| Heavy Slots | 1/2 active, 1 queued |
+| Fast Lane | 1/2 active |
+| Jobserver | 4/10 in use (target 10) |
+| Memory | compressor 2.00 GiB, swap 0.00 GiB |
+| Thermal | nominal (qos default, cpu 54%, load1m 3.25) |
+| Admission Hold | — |
+
+### Active Holders
+
+| Slot | PID | Role/QoS/Class | Elapsed | Meta | Command |
+| --- | --- | --- | --- | --- | --- |
+| 7 | 5101 | primary/default/normal | 20s | alpha, cpu 74.5% | cargo build --release |
+
+### Fast-Lane Holders
+
+| Slot | PID | Role/QoS/Class | Elapsed | Meta | Command |
+| --- | --- | --- | --- | --- | --- |
+| 9 | 5301 | fast_lane/default/normal | 2s | gamma, cpu 22.0% | cargo check --all-targets |
+
+### Queue
+
+| Pos | Class | Waiting | Blocked | Repo | Command |
+| --- | --- | --- | --- | --- | --- |
+| 1 | normal | 8s | launch_cooldown | beta | nix flake check |

@@ -1,5 +1,5 @@
 use crate::support::{
-    FakeTelemetry, GIB, PAGES_PER_MIB_16K, TestClient, fast_test_policy, floodgate_cmd,
+    FakeTelemetry, GIB, PAGES_PER_MIB_16K, TestClient, fast_test_policy, isolated_floodgate_cmd,
     start_test_daemon, start_test_daemon_with_policy, test_paths, wait_for_status,
 };
 use floodgate::client::{
@@ -13,7 +13,7 @@ use floodgate::protocol::{STATUS_SCHEMA_VERSION, ServerMessage, StatusSnapshot};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use std::fs;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -361,7 +361,7 @@ fn sigkill_of_gated_process_releases_slot_immediately() {
     let telemetry = FakeTelemetry::nominal();
     let (paths, handle) = start_test_daemon(&tmp, telemetry, 1);
 
-    let mut child = floodgate_cmd()
+    let mut child = isolated_floodgate_cmd(tmp.path())
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -409,7 +409,7 @@ fn nested_floodgate_run_passes_through_without_deadlocking() {
     let (paths, handle) = start_test_daemon(&tmp, tel, 1);
     let bin = env!("CARGO_BIN_EXE_floodgate");
 
-    let out = floodgate_cmd()
+    let out = isolated_floodgate_cmd(tmp.path())
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -465,8 +465,7 @@ fn nested_command_with_stripped_env_bypasses_via_ancestor_pid_without_deadlockin
         paths.socket_path.display()
     );
 
-    let out = Command::new(bin)
-        .env_remove("FLOODGATE_ACTIVE")
+    let out = isolated_floodgate_cmd(tmp.path())
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -504,7 +503,6 @@ fn nested_command_with_stripped_env_bypasses_via_ancestor_pid_without_deadlockin
     handle.stop().unwrap();
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn provenance_and_live_holder_health_reported_in_status_json() {
     let tmp = TempDir::new().unwrap();
@@ -521,39 +519,60 @@ fn provenance_and_live_holder_health_reported_in_status_json() {
     let (paths, handle) =
         start_test_daemon_with_policy(&tmp, telemetry, policy, Duration::from_millis(50));
 
-    let bin = env!("CARGO_BIN_EXE_floodgate");
-    let mut sleeper = Command::new(bin)
-        .current_dir(&sub_dir)
-        .env_remove("FLOODGATE_ACTIVE")
-        .env("FLOODGATE_LABEL", "supervisor-test-sleep")
-        .args([
-            "--socket",
-            paths.socket_path.to_str().unwrap(),
-            "run",
-            "--no-taskpolicy",
-            "--",
-            "sleep",
-            "10",
-        ])
-        .spawn()
-        .expect("spawn sleeping gated job");
+    struct ChildGuard(Option<std::process::Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let pgid = -(c.id() as i32);
+                let _ = kill(Pid::from_raw(pgid), Signal::SIGKILL);
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
 
-    let mut busy = Command::new(bin)
-        .current_dir(&sub_dir)
-        .env_remove("FLOODGATE_ACTIVE")
-        .env("FLOODGATE_LABEL", "supervisor-test-busy")
-        .args([
-            "--socket",
-            paths.socket_path.to_str().unwrap(),
-            "run",
-            "--no-taskpolicy",
-            "--",
-            "/bin/sh",
-            "-c",
-            "i=0; while :; do i=$((i + 1)); done",
-        ])
-        .spawn()
-        .expect("spawn cpu-busy gated job");
+    use std::os::unix::process::CommandExt;
+
+    let sleeper = ChildGuard(Some(
+        isolated_floodgate_cmd(tmp.path())
+            .current_dir(&sub_dir)
+            .env("FLOODGATE_LABEL", "supervisor-test-sleep")
+            .process_group(0)
+            .args([
+                "--socket",
+                paths.socket_path.to_str().unwrap(),
+                "run",
+                "--no-taskpolicy",
+                "--",
+                "sleep",
+                "10",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleeping gated job"),
+    ));
+
+    let busy = ChildGuard(Some(
+        isolated_floodgate_cmd(tmp.path())
+            .current_dir(&sub_dir)
+            .env("FLOODGATE_LABEL", "supervisor-test-busy")
+            .process_group(0)
+            .args([
+                "--socket",
+                paths.socket_path.to_str().unwrap(),
+                "run",
+                "--no-taskpolicy",
+                "--",
+                "/bin/sh",
+                "-c",
+                "end=$(($(date +%s) + 30)); i=0; while [ $i -lt 50000000 ]; do i=$((i + 1)); [ $((i % 50000)) -eq 0 ] && [ $(date +%s) -ge $end ] && break; done",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn cpu-busy gated job"),
+    ));
 
     let snap = wait_for_status(&handle, &paths, |s| {
         s.heavy_slots.holders.len() == 2
@@ -610,10 +629,8 @@ fn provenance_and_live_holder_health_reported_in_status_json() {
     {
         let _ = kill(Pid::from_raw(child_pid as i32), Signal::SIGKILL);
     }
-    let _ = sleeper.kill();
-    let _ = sleeper.wait();
-    let _ = busy.kill();
-    let _ = busy.wait();
+    drop(sleeper);
+    drop(busy);
     handle.stop().unwrap();
 }
 

@@ -1,0 +1,235 @@
+---
+source: tests/sim/snapshots.rs
+expression: rendered
+---
+budget:
+  critical:
+    heavy-slots: 0  # defaults
+    jobserver-fraction: null  # defaults
+    jobserver-tokens: 1  # defaults
+    qos: background  # defaults
+  elevated:
+    heavy-slots: 1  # defaults
+    jobserver-fraction: 0.5  # defaults
+    jobserver-tokens: null  # defaults
+    qos: utility  # defaults
+  interactive-reserve: 2  # defaults
+  normal:
+    heavy-slots: 2  # defaults
+    jobserver-fraction: 1  # defaults
+    jobserver-tokens: null  # defaults
+    qos: default  # defaults
+  pressured:
+    heavy-slots: 0  # defaults
+    jobserver-fraction: 0.34  # defaults
+    jobserver-tokens: null  # defaults
+    qos: background  # defaults
+build-process-names: [cargo, rustc, make, gmake, ninja, cc1, cc1plus, clang, clang++, ld, lld]  # defaults
+concurrency:
+  drr-quantum: 1  # defaults
+  eta-decay: 0.7  # defaults
+  eta-default-duration: 30s  # defaults
+  eta-window: 16  # defaults
+  expand-avail-mem-min: 35  # defaults
+  expand-cpu-max: 60  # defaults
+  expand-dwell: 5s  # defaults
+  fast-lane-demote-after: 10s  # defaults
+  fast-lane-max-slots: 2  # defaults
+  fast-lane-starvation-ceiling: 60s  # defaults
+  fast-lane-threshold: 5s  # defaults
+  hold-avail-mem-max: 20  # defaults
+  hold-swapout-mib-per-s: 16  # defaults
+  launch-cooldown: 6s  # env: FLOODGATE__CONCURRENCY__LAUNCH_COOLDOWN
+  max-slots: 6  # /etc/floodgate/config.yaml
+  min-slots: 1  # defaults
+  opaque-worker-cpu-max: 15  # defaults
+  recovery-dwell: 5s  # defaults
+  shrink-cpu-min: 90  # defaults
+  shrink-dwell: 3s  # defaults
+events:
+  max-subscribers: 32  # defaults
+  queue-depth-threshold: 5  # defaults
+  queue-wait-exceeded-after: 2m  # defaults
+  ring-capacity: 256  # defaults
+health:
+  opaque-worker-tools: [nix, nix-build, nix-shell, nix-instantiate, docker, podman, bazel, sccache]  # defaults
+  sample-interval: 5s  # defaults
+  stall-after: 5m  # defaults
+  stall-cpu-threshold-pct: 2  # defaults
+hysteresis:
+  escalate-after:
+    critical: 0s  # defaults
+    elevated: 3s  # defaults
+    pressured: 5s  # defaults
+  relax-after:
+    critical: 30s  # defaults
+    elevated: 30s  # defaults
+    pressured: 60s  # defaults
+memory:
+  decompress-mib-per-s: null  # defaults
+  kernel-level:
+    critical: critical  # defaults
+    warning: elevated  # defaults
+  swap-headroom-gib:
+    critical:
+      enter: 6  # defaults
+      exit: 10  # defaults
+    pressured:
+      enter: 16  # defaults
+      exit: 24  # defaults
+  swapin-mib-per-s:
+    critical:
+      enter: 128  # defaults
+      exit: 32  # defaults
+    elevated:
+      enter: 4  # defaults
+      exit: 1  # defaults
+    pressured:
+      enter: 32  # defaults
+      exit: 8  # defaults
+  swapout-mib-per-s:
+    elevated:
+      enter: 16  # defaults
+      exit: 4  # defaults
+    pressured:
+      enter: 96  # defaults
+      exit: 24  # defaults
+priority:
+  aging-enabled: true  # defaults
+  aging-interval: 10m  # defaults
+  ancestor-stop-list: [launchd, systemd, init, login, sshd, tmux, screen, zsh, bash, fish, sh, dash]  # defaults
+  extra-ancestor-stop-list: []  # defaults
+  max-aging-promotions: 2  # defaults
+runtime-dir: null  # defaults
+sampling:
+  rate-window: 15s  # defaults
+  tick: 2s  # env: FLOODGATE__SAMPLING__TICK
+  warmup: 7s  # /etc/floodgate/config.yaml
+schema-version: 1  # defaults
+shim-dir: null  # defaults
+shims:
+  cargo:
+    fast-lane-subcommands: [check]  # defaults
+    inject-jobserver: true  # defaults
+    passthrough-flags: ["--version", "-V", "--help", "-h"]  # defaults
+    passthrough-subcommands: [metadata, tree, fmt, locate-project, pkgid, verify-project, clean, search, help]  # defaults
+    skip-plus-prefix: true  # defaults
+    subcommands: [build, test, bench, run, doc, install, clippy, [nextest, run], llvm-cov, publish, package, miri]  # defaults
+    value-flags:
+      --color: 1  # defaults
+      --config: 1  # defaults
+      --manifest-path: 1  # defaults
+      --package: 1  # defaults
+      --target: 1  # defaults
+      --target-dir: 1  # defaults
+      -C: 1  # defaults
+      -Z: 1  # defaults
+      -p: 1  # defaults
+  make:
+    inject-jobserver: true  # defaults
+    match-all: true  # defaults
+    passthrough-flags: ["-n", "--dry-run", "--just-print", "--recon", "-q", "--question", "--version", "-v", "--help", "-h"]  # defaults
+    passthrough-subcommands: [help]  # defaults
+    skip-plus-prefix: false  # defaults
+    value-flags:
+      --directory: 1  # defaults
+      --file: 1  # defaults
+      --include-dir: 1  # defaults
+      --makefile: 1  # defaults
+      -C: 1  # defaults
+      -I: 1  # defaults
+      -f: 1  # defaults
+  nix:
+    inject-jobserver: false  # defaults
+    passthrough-flags: ["--dry-run", "--version", "--help"]  # defaults
+    passthrough-subcommands: [eval, fmt, [flake, metadata], [flake, show], [flake, info], path-info, search, [derivation, show], [develop, "--command"], [develop, "-c"], [shell, "--command"], [shell, "-c"], run, help]  # defaults
+    skip-plus-prefix: false  # defaults
+    subcommands: [build, develop, shell, print-dev-env, [flake, check], [profile, install], [profile, upgrade]]  # defaults
+    value-flags:
+      --arg: 2  # defaults
+      --argstr: 2  # defaults
+      --cores: 1  # defaults
+      --eval-store: 1  # defaults
+      --experimental-features: 1  # defaults
+      --expr: 1  # defaults
+      --extra-experimental-features: 1  # defaults
+      --file: 1  # defaults
+      --inputs-from: 1  # defaults
+      --log-format: 1  # defaults
+      --max-jobs: 1  # defaults
+      --option: 2  # defaults
+      --out-link: 1  # defaults
+      --override-input: 2  # defaults
+      --profile: 1  # defaults
+      --store: 1  # defaults
+      -I: 1  # defaults
+      -e: 1  # defaults
+      -f: 1  # defaults
+      -j: 1  # defaults
+      -o: 1  # defaults
+  nix-build:
+    inject-jobserver: false  # defaults
+    match-all: true  # defaults
+    passthrough-flags: ["--dry-run", "--version", "--help"]  # defaults
+    skip-plus-prefix: false  # defaults
+    value-flags:
+      --arg: 2  # defaults
+      --argstr: 2  # defaults
+      --attr: 1  # defaults
+      --cores: 1  # defaults
+      --eval-store: 1  # defaults
+      --log-format: 1  # defaults
+      --max-jobs: 1  # defaults
+      --option: 2  # defaults
+      --out-link: 1  # defaults
+      -A: 1  # defaults
+      -I: 1  # defaults
+      -j: 1  # defaults
+      -o: 1  # defaults
+  npm:
+    inject-jobserver: false  # defaults
+    passthrough-flags: ["--version", "-v", "--help", "-h", "--dry-run"]  # defaults
+    passthrough-subcommands: [help, ls, list, view, info, show, config, whoami, ping, doctor, outdated, explain, why, root, prefix, bin, version]  # defaults
+    skip-plus-prefix: false  # defaults
+    subcommands: [[run, build], [run, test], [run, lint], [run, typecheck], [run, check], test, t, ci, install, i, rebuild, pack, publish, build]  # defaults
+    value-flags:
+      --prefix: 1  # defaults
+      --workspace: 1  # defaults
+      -C: 1  # defaults
+      -w: 1  # defaults
+  pnpm:
+    inject-jobserver: false  # defaults
+    passthrough-flags: ["--version", "-v", "--help", "-h", "--dry-run"]  # defaults
+    passthrough-subcommands: [help, ls, list, view, info, config, whoami, root, bin, why, outdated, env, store]  # defaults
+    skip-plus-prefix: false  # defaults
+    subcommands: [build, test, t, install, i, rebuild, pack, publish, [run, build], [run, test], [run, lint], [run, typecheck], [run, check], typecheck, lint]  # defaults
+    value-flags:
+      --dir: 1  # defaults
+      --filter: 1  # defaults
+      -C: 1  # defaults
+      -F: 1  # defaults
+  pytest:
+    inject-jobserver: false  # defaults
+    match-all: true  # defaults
+    passthrough-flags: ["--collect-only", "--co", "--version", "-V", "--help", "-h", "--markers", "--fixtures", "--setup-plan"]  # defaults
+    skip-plus-prefix: false  # defaults
+    value-flags:
+      --numprocesses: 1  # defaults
+      --override-ini: 1  # defaults
+      --rootdir: 1  # defaults
+      -c: 1  # defaults
+      -k: 1  # defaults
+      -m: 1  # defaults
+      -n: 1  # defaults
+      -o: 1  # defaults
+starvation:
+  max-wait: 10m  # defaults
+  states: [pressured]  # defaults
+  trickle-slots: 1  # defaults
+supervisor:
+  default-override-ttl: 15m  # defaults
+  max-override-ttl: 1h  # defaults
+thermal:
+  critical: critical  # defaults
+  fair: elevated  # defaults
+  serious: pressured  # defaults

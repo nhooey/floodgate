@@ -1,0 +1,20 @@
+---
+source: tests/sim/snapshots.rs
+expression: healthy_json
+---
+{
+  "state": "healthy",
+  "exit_code": 0,
+  "reachable": true,
+  "fresh": true,
+  "daemon_pid": 4242,
+  "status_age_ms": 500,
+  "max_status_age_ms": null,
+  "pressure_state": "normal",
+  "hold_reason": null,
+  "active_slots": 1,
+  "slot_limit": 2,
+  "queued": 1,
+  "oldest_wait_ms": 8000,
+  "reasons": []
+}
