@@ -7,69 +7,19 @@ self:
 }:
 let
   cfg = config.services.floodgate;
-  defaultPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-  yamlFormat = pkgs.formats.yaml { };
+  common = import ./floodgate-common.nix { inherit lib pkgs self; };
+  configFile = common.mkConfigFile cfg;
+  programArgs = common.mkProgramArgs cfg configFile;
 in
 {
-  options.services.floodgate = {
-    enable = lib.mkEnableOption "floodgate macOS resource coordination daemon";
-
-    package = lib.mkOption {
-      type = lib.types.package;
-      default = defaultPkg;
-      description = "The floodgate package to run.";
-    };
-
-    settings = lib.mkOption {
-      type = yamlFormat.type;
-      default = { };
-      description = "YAML configuration settings written to floodgate.yaml and passed via --config.";
-    };
-
-    heavySlots = lib.mkOption {
-      type = lib.types.nullOr lib.types.ints.positive;
-      default = null;
-      description = "Optional CLI override for maximum concurrent heavy-command slots in normal state.";
-    };
-
-    socketPath = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
-      default = null;
-      description = "Optional override for the daemon Unix domain socket path.";
-    };
-
-    statusFile = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
-      default = null;
-      description = "Optional override for the atomic JSON status snapshot path.";
-    };
-
-    jobserverFifo = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
-      default = null;
-      description = "Optional override for the GNU Make 4.4 jobserver FIFO path.";
-    };
-
-    logPath = lib.mkOption {
-      type = lib.types.str;
-      default = "~/Library/Logs/floodgate.log";
-      description = "Log file path for launchd stdout/stderr.";
-    };
-
-    extraArgs = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
-      default = [ ];
-      description = "Additional command-line arguments passed to floodgate daemon.";
-    };
+  options.services.floodgate = common.mkOptions {
+    description = "floodgate macOS resource coordination daemon";
+    defaultLogPath = "~/Library/Logs/floodgate.log";
   };
 
   config = lib.mkIf cfg.enable {
     launchd.user.agents.floodgate = {
-      serviceConfig =
-        (import ./launchd-agent.nix {
-          inherit lib pkgs cfg;
-          package = cfg.package;
-        }).config;
+      serviceConfig = (import ./launchd-agent.nix { inherit cfg programArgs; }).config;
     };
   };
 }

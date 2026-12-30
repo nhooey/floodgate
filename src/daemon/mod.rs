@@ -15,12 +15,14 @@ use crate::core::{
 };
 use crate::idle::{IdleTelemetry, NativeIdleTelemetry};
 use crate::jobserver::FifoJobserver;
-use crate::paths::{GatePaths, ensure_runtime_dir};
+use crate::paths::{GatePaths, ensure_runtime_dir, is_dir_private_owner_only};
 use crate::process_tree::{NativeProcessTreeSampler, ProcessTreeSampler};
 use crate::telemetry::{TelemetrySource, now_ms};
-use std::fs;
+use std::fs::{self, DirBuilder};
 use std::io;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -282,17 +284,13 @@ pub async fn run_daemon_async(
         status_signal,
     } = options;
 
-    if let Some(parent) = config.paths.socket_path.parent() {
-        ensure_runtime_dir(parent)?;
-    }
     if let Some(parent) = config.paths.status_file.parent() {
-        ensure_runtime_dir(parent)?;
-    }
-    if config.paths.socket_path.exists() {
-        cleanup_socket_file(&config.paths.socket_path);
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            ensure_runtime_dir(parent)?;
+        }
     }
 
-    let listener = match UnixListener::bind(&config.paths.socket_path) {
+    let listener = match bind_unix_socket_hardened(&config.paths.socket_path) {
         Ok(l) => l,
         Err(e) => {
             if let Some(r) = ready.take() {
@@ -361,6 +359,12 @@ pub async fn run_daemon_async(
     );
 
     actor.publish();
+    let watchdog_period = if install_signals {
+        sd_notify_bridge::notify_ready(&actor.systemd_status_summary());
+        sd_notify_bridge::watchdog_interval().map(|half| tick_dur.min(half))
+    } else {
+        None
+    };
     if let Some(r) = ready.take() {
         let _ = r.send(Ok(()));
     }
@@ -372,6 +376,11 @@ pub async fn run_daemon_async(
 
     let mut tick_interval = tokio::time::interval_at(TokioInstant::now() + tick_dur, tick_dur);
     tick_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut watchdog_timer = watchdog_period.map(|period| {
+        let mut iv = tokio::time::interval_at(TokioInstant::now() + period, period);
+        iv.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        iv
+    });
 
     let mut sigint = if install_signals {
         Some(unix_signal(SignalKind::interrupt())?)
@@ -458,6 +467,16 @@ pub async fn run_daemon_async(
                     ));
                 }
             }
+            _ = async {
+                match watchdog_timer.as_mut() {
+                    Some(iv) => iv.tick().await,
+                    None => std::future::pending().await,
+                }
+            }, if watchdog_timer.is_some() => {
+                if install_signals {
+                    sd_notify_bridge::notify_watchdog(&actor.systemd_status_summary());
+                }
+            }
             idle_res = async {
                 match idle_refresh.as_mut() {
                     Some((_, handle)) => handle.await,
@@ -475,6 +494,9 @@ pub async fn run_daemon_async(
     }
 
     shutdown.cancel();
+    if install_signals {
+        sd_notify_bridge::notify_stopping("shutting down");
+    }
     if let Some((_, handle)) = idle_refresh.take() {
         handle.abort();
     }
@@ -494,4 +516,121 @@ pub async fn run_daemon_async(
 
 fn cleanup_socket_file(path: &Path) {
     let _ = fs::remove_file(path);
+}
+
+static SOCKET_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Bind `socket_path` with mode `0600` without exposing a permissive permission window.
+///
+/// - If `parent` does not exist, it is created with `DirBuilderExt::mode(0o700)`.
+/// - If `parent` is already an owner-only private directory (`mode & 0o077 == 0`), bind directly
+///   and set mode `0o600`.
+/// - Otherwise (`parent` is a shared directory such as `/tmp` or a `0755` directory), bind inside
+///   a sibling `0700` temporary directory, `set_permissions(0o600)`, atomically `fs::rename` onto
+///   `socket_path`, and remove the temporary directory.
+fn bind_unix_socket_hardened(socket_path: &Path) -> io::Result<UnixListener> {
+    let parent = socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    if !parent.exists() {
+        ensure_runtime_dir(parent)?;
+    }
+
+    if is_dir_private_owner_only(parent)? {
+        if socket_path.exists() {
+            cleanup_socket_file(socket_path);
+        }
+        let listener = UnixListener::bind(socket_path)?;
+        if let Err(err) = fs::set_permissions(socket_path, fs::Permissions::from_mode(0o600)) {
+            drop(listener);
+            cleanup_socket_file(socket_path);
+            return Err(err);
+        }
+        return Ok(listener);
+    }
+
+    // Shared directory path: stage socket inside a sibling 0700 temp directory before atomic rename.
+    let pid = std::process::id();
+    let mut tmp_dir = None;
+    for _ in 0..32 {
+        let seq = SOCKET_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".fg-{pid}-{seq}"));
+        match DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => {
+                let _ = fs::set_permissions(&candidate, fs::Permissions::from_mode(0o700));
+                tmp_dir = Some(candidate);
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let tmp_dir = tmp_dir.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to allocate private temporary directory for Unix socket bind",
+        )
+    })?;
+    let tmp_sock = tmp_dir.join("s");
+    let bind_res = (|| -> io::Result<UnixListener> {
+        let listener = UnixListener::bind(&tmp_sock)?;
+        fs::set_permissions(&tmp_sock, fs::Permissions::from_mode(0o600))?;
+        fs::rename(&tmp_sock, socket_path)?;
+        Ok(listener)
+    })();
+    if bind_res.is_err() {
+        let _ = fs::remove_file(&tmp_sock);
+    }
+    let _ = fs::remove_dir(&tmp_dir);
+    bind_res
+}
+
+#[cfg(target_os = "linux")]
+mod sd_notify_bridge {
+    use sd_notify::NotifyState;
+    use std::time::Duration;
+
+    fn is_active() -> bool {
+        sd_notify::booted().unwrap_or(false)
+    }
+
+    pub(super) fn watchdog_interval() -> Option<Duration> {
+        if !is_active() {
+            return None;
+        }
+        sd_notify::watchdog_enabled().map(|period| (period / 2).max(Duration::from_millis(100)))
+    }
+
+    pub(super) fn notify_ready(status: &str) {
+        if is_active() {
+            let _ = sd_notify::notify(&[NotifyState::Ready, NotifyState::Status(status)]);
+        }
+    }
+
+    pub(super) fn notify_watchdog(status: &str) {
+        if is_active() {
+            let _ = sd_notify::notify(&[NotifyState::Watchdog, NotifyState::Status(status)]);
+        }
+    }
+
+    pub(super) fn notify_stopping(status: &str) {
+        if is_active() {
+            let _ = sd_notify::notify(&[NotifyState::Stopping, NotifyState::Status(status)]);
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+mod sd_notify_bridge {
+    use std::time::Duration;
+
+    pub(super) fn watchdog_interval() -> Option<Duration> {
+        None
+    }
+
+    pub(super) fn notify_ready(_status: &str) {}
+    pub(super) fn notify_watchdog(_status: &str) {}
+    pub(super) fn notify_stopping(_status: &str) {}
 }

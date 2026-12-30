@@ -207,11 +207,30 @@ fn c_char_array_to_string(buf: &[std::os::raw::c_char]) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn cached_boot_time_with<F>(
+    cell: &std::sync::OnceLock<Option<u64>>,
+    read_proc_stat: F,
+) -> Option<u64>
+where
+    F: FnOnce() -> Option<String>,
+{
+    *cell.get_or_init(|| {
+        let proc_stat = read_proc_stat()?;
+        parse_linux_boot_time_secs(&proc_stat)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn cached_linux_boot_time_secs() -> Option<u64> {
+    static BTIME_SECS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    cached_boot_time_with(&BTIME_SECS, || std::fs::read_to_string("/proc/stat").ok())
+}
+
 #[cfg(target_os = "linux")]
 fn query_process_info(pid: u32) -> Option<ProcessAncestor> {
     let stat_contents = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let proc_stat = std::fs::read_to_string("/proc/stat").ok()?;
-    let btime = parse_linux_boot_time_secs(&proc_stat)?;
+    let btime = cached_linux_boot_time_secs()?;
     let ticks = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
     if ticks <= 0 {
         return None;
@@ -353,6 +372,27 @@ mod tests {
     fn parses_linux_btime_from_proc_stat() {
         let proc_stat = "cpu 1 2 3\nbtime 1700001234\nprocesses 500\n";
         assert_eq!(parse_linux_boot_time_secs(proc_stat), Some(1_700_001_234));
+    }
+
+    #[test]
+    fn caches_linux_btime_once_across_ancestor_hops() {
+        use std::sync::OnceLock;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cell: OnceLock<Option<u64>> = OnceLock::new();
+        let reads = AtomicUsize::new(0);
+        for _ in 0..8 {
+            let btime = cached_boot_time_with(&cell, || {
+                reads.fetch_add(1, Ordering::SeqCst);
+                Some("cpu  1 2 3 4\nbtime 1700009999\n".to_string())
+            });
+            assert_eq!(btime, Some(1_700_009_999));
+        }
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "btime OnceLock must read /proc/stat exactly once across multiple ancestor hops"
+        );
     }
 
     #[cfg(target_os = "macos")]

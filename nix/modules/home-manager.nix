@@ -7,66 +7,31 @@ self:
 }:
 let
   cfg = config.services.floodgate;
-  defaultPkg = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-  yamlFormat = pkgs.formats.yaml { };
+  common = import ./floodgate-common.nix { inherit lib pkgs self; };
+  configFile = common.mkConfigFile cfg;
+  programArgs = common.mkProgramArgs cfg configFile;
+  isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
+  isLinux = pkgs.stdenv.hostPlatform.isLinux;
 in
 {
-  options.services.floodgate = {
-    enable = lib.mkEnableOption "floodgate macOS resource coordination daemon";
-
-    package = lib.mkOption {
-      type = lib.types.package;
-      default = defaultPkg;
-      description = "The floodgate package to run.";
-    };
-
-    settings = lib.mkOption {
-      type = yamlFormat.type;
-      default = { };
-      description = "YAML configuration settings written to floodgate.yaml and passed via --config.";
-    };
-
-    heavySlots = lib.mkOption {
-      type = lib.types.nullOr lib.types.ints.positive;
-      default = null;
-      description = "Optional CLI override for maximum concurrent heavy-command slots in normal state.";
-    };
-
-    socketPath = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
-      default = null;
-      description = "Optional override for the daemon Unix domain socket path.";
-    };
-
-    statusFile = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
-      default = null;
-      description = "Optional override for the atomic JSON status snapshot path.";
-    };
-
-    jobserverFifo = lib.mkOption {
-      type = lib.types.nullOr lib.types.str;
-      default = null;
-      description = "Optional override for the GNU Make 4.4 jobserver FIFO path.";
-    };
-
-    logPath = lib.mkOption {
-      type = lib.types.str;
-      default = "${config.home.homeDirectory}/Library/Logs/floodgate.log";
-      description = "Log file path for launchd stdout/stderr.";
-    };
-
-    extraArgs = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
-      default = [ ];
-      description = "Additional command-line arguments passed to floodgate daemon.";
-    };
+  options.services.floodgate = common.mkOptions {
+    description = "floodgate resource coordination daemon";
+    defaultLogPath = "${config.home.homeDirectory}/Library/Logs/floodgate.log";
+    includeWatchdogSec = true;
   };
 
-  config = lib.mkIf cfg.enable {
-    launchd.agents.floodgate = import ./launchd-agent.nix {
-      inherit lib pkgs cfg;
-      package = cfg.package;
-    };
-  };
+  config = lib.mkIf cfg.enable (
+    lib.mkMerge [
+      (lib.mkIf isDarwin {
+        launchd.agents.floodgate = import ./launchd-agent.nix { inherit cfg programArgs; };
+      })
+      (lib.mkIf isLinux {
+        systemd.user.services.floodgate = {
+          Unit.Description = "floodgate resource coordination daemon";
+          Service = common.mkSystemdBaseServiceConfig cfg configFile;
+          Install.WantedBy = [ "default.target" ];
+        };
+      })
+    ]
+  );
 }

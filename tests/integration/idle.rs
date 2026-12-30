@@ -164,7 +164,7 @@ fn idle_class_try_admits_and_denies_all_gates_with_single_flight() {
             "--require-ac",
             "--no-taskpolicy",
             "--",
-            "/bin/sleep",
+            "sleep",
             "30",
         ])
         .stdout(Stdio::null())

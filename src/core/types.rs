@@ -124,10 +124,11 @@ impl fmt::Display for SlotRole {
     }
 }
 
-/// macOS unified-memory pressure level (from `kern.memorystatus_vm_pressure_level` / GCD).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+/// Memory pressure level (macOS `kern.memorystatus_vm_pressure_level` / GCD or Linux cgroup v2 + optional PSI).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryPressure {
+    #[default]
     Normal,
     Warning,
     Critical,
@@ -284,6 +285,13 @@ pub struct TelemetrySnapshot {
     pub swapfile_size_max: u64,
     #[serde(default)]
     pub vm_volume_free_bytes: u64,
+    /// Optional fractional available-memory percentage `[0.0, 100.0]` computed directly
+    /// from platform/cgroup ceilings (e.g. Linux `min(memory.high, memory.max)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_memory_pct_override: Option<f64>,
+    /// Optional Linux cgroup v2 CFS throttle ratio `delta_nr_throttled / delta_nr_periods` in `[0.0, 1.0]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_cpu_throttle_ratio: Option<f64>,
 }
 
 impl Default for TelemetrySnapshot {
@@ -317,6 +325,8 @@ impl Default for TelemetrySnapshot {
             swapfile_limit: 0,
             swapfile_size_max: 0,
             vm_volume_free_bytes: 0,
+            available_memory_pct_override: None,
+            cgroup_cpu_throttle_ratio: None,
         }
     }
 }
@@ -330,9 +340,13 @@ impl TelemetrySnapshot {
         }
     }
 
-    /// Available (uncompressed) memory percentage: prefers `kern.memorystatus_level`,
+    /// Available (uncompressed) memory percentage: prefers `available_memory_pct_override`
+    /// (e.g. Linux cgroup v2 `min(memory.high, memory.max)`), then `kern.memorystatus_level`,
     /// falling back to `(active + inactive + free + speculative) * page_size / total_memory`.
     pub fn available_memory_pct(&self, total_memory_bytes: u64) -> Option<f64> {
+        if let Some(pct) = self.available_memory_pct_override {
+            return Some(pct.clamp(0.0, 100.0));
+        }
         if let Some(level) = self.memorystatus_level {
             return Some((level as f64).clamp(0.0, 100.0));
         }
@@ -350,10 +364,10 @@ impl TelemetrySnapshot {
     }
 
     /// Swap headroom: `allocated - used + min(vm_volume_free, files_left * max_file_size)`.
-    /// Returns `None` when swapper limits and VM volume free space are both unavailable.
+    /// Returns `None` when dynamic swapper limits and VM volume free space are both unavailable
+    /// (e.g. Linux hosts with fixed swap partitions or zram).
     pub fn swap_headroom_bytes(&self) -> Option<u64> {
-        if self.swapfile_limit == 0 && self.vm_volume_free_bytes == 0 && self.swap_total_bytes == 0
-        {
+        if self.swapfile_limit == 0 && self.vm_volume_free_bytes == 0 {
             return None;
         }
         let avail_in_existing = self.swap_total_bytes.saturating_sub(self.swap_used_bytes);
