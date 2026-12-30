@@ -112,7 +112,7 @@ impl MaintenanceHarness {
             "FLOODGATE_ACTIVE",
             "FLOODGATE_SLOT_ID",
             "FLOODGATE_ROLE",
-            "FLOODGATE_TASK_EPOCH_MS",
+            "FLOODGATE_TASK_EPOCH",
         ] {
             cmd.env_remove(var);
         }
@@ -377,7 +377,7 @@ fn outer_floodgate_idle_invokes_idle_maintenance_drain_inside_gate() {
         "FLOODGATE_ACTIVE",
         "FLOODGATE_SLOT_ID",
         "FLOODGATE_ROLE",
-        "FLOODGATE_TASK_EPOCH_MS",
+        "FLOODGATE_TASK_EPOCH",
     ] {
         out_cmd.env_remove(var);
     }

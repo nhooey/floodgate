@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - per-key-duration-memory-and-bounded-fast-lane
 touches:

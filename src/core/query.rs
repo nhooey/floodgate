@@ -24,12 +24,14 @@ pub const KNOWN_EVENT_IDENTIFIERS: &[&str] = &[
     "wait",
     "duration",
     "cpu",
+    "demote_after",
     // Millisecond integer counterparts
     "elapsed_ms",
     "idle_for_ms",
     "wait_ms",
     "duration_ms",
     "cpu_ms",
+    "demote_after_ms",
     // Pressure fields
     "from",
     "to",
@@ -50,6 +52,9 @@ pub const KNOWN_EVENT_IDENTIFIERS: &[&str] = &[
     "command",
     "active_slots",
     "slot_limit",
+    "active_heavy_slots",
+    "heavy_slot_limit",
+    "key",
     "position",
     "queue_len",
     "depth",
@@ -183,7 +188,7 @@ impl CompiledEventQuery {
             program,
         };
 
-        // 2. Dry-run across all 9 canonical event prototypes so unknown functions, type
+        // 2. Dry-run across all 10 canonical event prototypes so unknown functions, type
         //    mismatches, and non-boolean results fail fast at subscribe time.
         for sample in probe_events() {
             let ctx = build_event_context(&query.env, &sample);
@@ -337,12 +342,14 @@ fn build_event_context(env: &Arc<Env>, event: &GateDomainEvent) -> Context<'stat
     ctx.add_variable_from_value("idle_for", zero_dur.clone());
     ctx.add_variable_from_value("wait", zero_dur.clone());
     ctx.add_variable_from_value("duration", zero_dur.clone());
-    ctx.add_variable_from_value("cpu", zero_dur);
+    ctx.add_variable_from_value("cpu", zero_dur.clone());
+    ctx.add_variable_from_value("demote_after", zero_dur);
     ctx.add_variable_from_value("elapsed_ms", 0_i64);
     ctx.add_variable_from_value("idle_for_ms", 0_i64);
     ctx.add_variable_from_value("wait_ms", 0_i64);
     ctx.add_variable_from_value("duration_ms", 0_i64);
     ctx.add_variable_from_value("cpu_ms", 0_i64);
+    ctx.add_variable_from_value("demote_after_ms", 0_i64);
 
     ctx.add_variable_from_value("from", String::new());
     ctx.add_variable_from_value("to", String::new());
@@ -363,6 +370,9 @@ fn build_event_context(env: &Arc<Env>, event: &GateDomainEvent) -> Context<'stat
     ctx.add_variable_from_value("command", String::new());
     ctx.add_variable_from_value("active_slots", 0_i64);
     ctx.add_variable_from_value("slot_limit", 0_i64);
+    ctx.add_variable_from_value("active_heavy_slots", 0_i64);
+    ctx.add_variable_from_value("heavy_slot_limit", 0_i64);
+    ctx.add_variable_from_value("key", String::new());
     ctx.add_variable_from_value("position", 0_i64);
     ctx.add_variable_from_value("queue_len", 0_i64);
     ctx.add_variable_from_value("depth", 0_i64);
@@ -553,6 +563,31 @@ fn build_event_context(env: &Arc<Env>, event: &GateDomainEvent) -> Context<'stat
             ctx.add_variable_from_value("in_use", *in_use as i64);
             ctx.add_variable_from_value("target", *target as i64);
         }
+        GateEventPayload::FastLaneDemoted {
+            slot_id,
+            pid,
+            priority_class,
+            command,
+            key,
+            elapsed_ms,
+            demote_after_ms,
+            active_heavy_slots,
+            heavy_slot_limit,
+            provenance,
+        } => {
+            ctx.add_variable_from_value("slot_id", *slot_id as i64);
+            ctx.add_variable_from_value("pid", i64::from(*pid));
+            ctx.add_variable_from_value("priority_class", priority_class.to_string());
+            ctx.add_variable_from_value("command", command.clone());
+            ctx.add_variable_from_value("key", key.clone());
+            ctx.add_variable_from_value("elapsed", ms_to_cel_duration(*elapsed_ms));
+            ctx.add_variable_from_value("elapsed_ms", *elapsed_ms as i64);
+            ctx.add_variable_from_value("demote_after", ms_to_cel_duration(*demote_after_ms));
+            ctx.add_variable_from_value("demote_after_ms", *demote_after_ms as i64);
+            ctx.add_variable_from_value("active_heavy_slots", *active_heavy_slots as i64);
+            ctx.add_variable_from_value("heavy_slot_limit", *heavy_slot_limit as i64);
+            bind_provenance(&mut ctx, provenance);
+        }
         GateEventPayload::SupervisorChanged {
             action,
             actor,
@@ -658,6 +693,22 @@ fn probe_events() -> Vec<GateDomainEvent> {
             recovered_tokens: 2,
             in_use: 0,
             target: 8,
+        },
+        GateEventPayload::FastLaneDemoted {
+            slot_id: 3,
+            pid: 103,
+            priority_class: PriorityClass::Normal,
+            command: "cargo check".to_string(),
+            key: "cargo:check".to_string(),
+            elapsed_ms: 10_500,
+            demote_after_ms: 10_000,
+            active_heavy_slots: 2,
+            heavy_slot_limit: 1,
+            provenance: JobProvenance {
+                tool: Some("cargo".to_string()),
+                subcommand: Some("check".to_string()),
+                ..JobProvenance::default()
+            },
         },
         GateEventPayload::SupervisorChanged {
             action: "set_cap".to_string(),
@@ -890,6 +941,49 @@ mod tests {
             bad_types.unwrap_err(),
             QueryCompileError::Evaluation { .. }
         ));
+    }
+
+    #[test]
+    fn fast_lane_demoted_query_compiles_and_matches() {
+        let q = CompiledEventQuery::compile(
+            Some(
+                r#"kind == "fast_lane.demoted" && key == "cargo:check" && elapsed >= demote_after"#,
+            ),
+            0,
+        )
+        .expect("fast_lane.demoted query should compile");
+
+        let ev = GateDomainEvent {
+            schema_version: EVENT_SCHEMA_VERSION,
+            seq: 11,
+            timestamp_ms: 12_000,
+            payload: GateEventPayload::FastLaneDemoted {
+                slot_id: 9,
+                pid: 400,
+                priority_class: PriorityClass::Normal,
+                command: "cargo check".to_string(),
+                key: "cargo:check".to_string(),
+                elapsed_ms: 10_200,
+                demote_after_ms: 10_000,
+                active_heavy_slots: 2,
+                heavy_slot_limit: 1,
+                provenance: JobProvenance {
+                    tool: Some("cargo".to_string()),
+                    subcommand: Some("check".to_string()),
+                    ..JobProvenance::default()
+                },
+            },
+        };
+        assert!(q.matches(&ev));
+        let mut other_payload = ev.payload.clone();
+        if let GateEventPayload::FastLaneDemoted { key, .. } = &mut other_payload {
+            *key = "nix:eval".to_string();
+        }
+        let other = GateDomainEvent {
+            payload: other_payload,
+            ..ev
+        };
+        assert!(!q.matches(&other));
     }
 
     #[test]

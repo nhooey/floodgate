@@ -26,6 +26,29 @@ sampling:
   rate-window: 15s
   warmup: 5s
 
+# Closed-loop headroom concurrency controller, fast lane, and DRR fairness.
+concurrency:
+  min-slots: 1
+  max-slots: 4
+  launch-cooldown: 5s
+  expand-cpu-max: 60.0
+  shrink-cpu-min: 90.0
+  expand-avail-mem-min: 35.0
+  hold-avail-mem-max: 20.0
+  hold-swapout-mib-per-s: 16.0
+  expand-dwell: 5s
+  shrink-dwell: 3s
+  recovery-dwell: 5s
+  opaque-worker-cpu-max: 15.0
+  eta-window: 16
+  eta-decay: 0.7
+  eta-default-duration: 30s
+  fast-lane-max-slots: 2
+  fast-lane-threshold: 5s
+  fast-lane-demote-after: 10s
+  fast-lane-starvation-ceiling: 60s
+  drr-quantum: 1
+
 # Unified-memory pressure and VM paging hysteresis bands.
 memory:
   kernel-level:

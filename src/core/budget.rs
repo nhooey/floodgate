@@ -1,5 +1,7 @@
 use super::pressure::ControllerState;
-use super::types::{HardwareTopology, PolicyConfig, PressureState, PriorityClass, QosTier};
+use super::types::{
+    AdmissionHoldReason, HardwareTopology, PolicyConfig, PressureState, PriorityClass, QosTier,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -173,18 +175,28 @@ impl PolicyOverrideSet {
     }
 }
 
-/// Validate that a supervisor override patch does not attempt to raise slot or token caps above
-/// the current baseline safety limits while the host is in `Pressured` or `Critical` state.
+/// Validate that a supervisor override patch stays within configured concurrency bounds and does
+/// not attempt to raise slot or token caps above safety limits while held or in `Pressured`/`Critical`.
 pub fn validate_override_safety(
     patch: &OverridePatch,
     topology: &HardwareTopology,
     controller: &ControllerState,
     policy: &PolicyConfig,
 ) -> Result<(), String> {
-    if !matches!(
-        controller.state,
-        PressureState::Pressured | PressureState::Critical
-    ) {
+    let in_safety_hold = controller.concurrency.hold_reason.is_some()
+        || matches!(
+            controller.state,
+            PressureState::Pressured | PressureState::Critical
+        );
+    if !in_safety_hold {
+        if let Some(req) = patch.heavy_slots {
+            if req > policy.concurrency.max_slots {
+                return Err(format!(
+                    "cannot set heavy_slots={req} above configured concurrency.max-slots ({})",
+                    policy.concurrency.max_slots
+                ));
+            }
+        }
         return Ok(());
     }
     let state_budget = policy.budget.for_state(controller.state);
@@ -193,7 +205,7 @@ pub fn validate_override_safety(
         .saturating_sub(policy.budget.interactive_reserve)
         .max(1);
     let safety_tokens = state_budget.resolve_tokens(base_tokens);
-    let safety_slots = state_budget.heavy_slots;
+    let safety_slots = 0;
 
     if let Some(req) = patch.heavy_slots {
         if req > safety_slots {
@@ -251,12 +263,30 @@ impl fmt::Display for AdmissionBlockReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceBudget {
     pub heavy_slot_limit: usize,
+    #[serde(default)]
+    pub target_limit: usize,
+    #[serde(default)]
+    pub launch_cooldown_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_reason: Option<AdmissionHoldReason>,
     pub jobserver_token_target: usize,
     pub fifo_tokens: usize,
     pub recommended_qos: QosTier,
     pub admission_block_reason: Option<AdmissionBlockReason>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub paused_classes: BTreeSet<PriorityClass>,
+    #[serde(default)]
+    pub eta_default_duration_ms: u64,
+    #[serde(default)]
+    pub fast_lane_max_slots: usize,
+    #[serde(default)]
+    pub fast_lane_threshold_ms: u64,
+    #[serde(default)]
+    pub fast_lane_demote_after_ms: u64,
+    #[serde(default)]
+    pub fast_lane_starvation_ceiling_ms: u64,
+    #[serde(default)]
+    pub drr_quantum: usize,
 }
 
 /// Pure function computing the current resource budget from controller state, policy, and
@@ -279,6 +309,14 @@ pub fn compute_budget(
     let pressure_tokens = state_budget.resolve_tokens(base_tokens);
     let recommended_qos = state_budget.qos;
 
+    let min_slots = policy.concurrency.min_slots.max(1);
+    let max_slots = policy.concurrency.max_slots.max(min_slots);
+    let target_limit = controller
+        .concurrency
+        .target_limit
+        .clamp(min_slots, max_slots);
+    let hold_reason = controller.concurrency.hold_reason;
+
     let (mut pressure_heavy_slots, mut block_reason) = if warmup_remaining > 0 {
         (
             0,
@@ -286,7 +324,7 @@ pub fn compute_budget(
                 remaining_ms: warmup_remaining,
             }),
         )
-    } else if state_budget.heavy_slots == 0 && controller.state != PressureState::Normal {
+    } else if hold_reason.is_some() {
         let detail = format_pressure_detail(controller, policy);
         (
             0,
@@ -296,7 +334,7 @@ pub fn compute_budget(
             }),
         )
     } else {
-        (state_budget.heavy_slots, None)
+        (target_limit, None)
     };
 
     // Starvation trickle: allow 1 slot in Pressured when 0 active holders and queue head waited >= max_wait.
@@ -311,7 +349,7 @@ pub fn compute_budget(
         block_reason = None;
     }
 
-    // Apply supervisor override: never weakens a safety hold, can tighten ceiling.
+    // Apply supervisor override: never weakens a safety hold, caps dynamic target within bounds.
     let heavy_slot_limit = match overrides.heavy_slots_value() {
         Some(0) => {
             if block_reason.is_none() {
@@ -338,11 +376,20 @@ pub fn compute_budget(
 
     ResourceBudget {
         heavy_slot_limit,
+        target_limit,
+        launch_cooldown_ms: policy.concurrency.launch_cooldown_ms(),
+        hold_reason,
         jobserver_token_target,
         fifo_tokens,
         recommended_qos,
         admission_block_reason: block_reason,
         paused_classes: overrides.paused_class_set(),
+        eta_default_duration_ms: policy.concurrency.eta_default_duration_ms(),
+        fast_lane_max_slots: policy.concurrency.fast_lane_max_slots,
+        fast_lane_threshold_ms: policy.concurrency.fast_lane_threshold_ms(),
+        fast_lane_demote_after_ms: policy.concurrency.fast_lane_demote_after_ms(),
+        fast_lane_starvation_ceiling_ms: policy.concurrency.fast_lane_starvation_ceiling_ms(),
+        drr_quantum: policy.concurrency.drr_quantum.max(1),
     }
 }
 
@@ -379,7 +426,10 @@ mod tests {
 
         let budget = compute_budget(&topo, &ctrl, &cfg, &PolicyOverrideSet::default(), 0, None);
         assert_eq!(ctrl.state, PressureState::Normal);
-        assert_eq!(budget.heavy_slot_limit, 2);
+        assert_eq!(budget.heavy_slot_limit, 1);
+        assert_eq!(budget.target_limit, 1);
+        assert_eq!(budget.launch_cooldown_ms, 5_000);
+        assert_eq!(budget.hold_reason, None);
         // 8 P-cores + 4 E-cores = 12 total - 2 interactive_reserve = 10 tokens.
         assert_eq!(budget.jobserver_token_target, 10);
         assert_eq!(budget.fifo_tokens, 9);
@@ -524,8 +574,14 @@ mod tests {
         assert_eq!(b_press.jobserver_token_target, 3);
 
         // validate_override_safety explicitly rejects attempts to raise caps above safety limits
-        // in Pressured or Critical states.
+        // in Pressured or Critical states, and rejects overrides above concurrency.max_slots.
         assert!(validate_override_safety(&patch, &topo, &ctrl_press, &cfg).is_err());
+
+        let too_high = OverridePatch {
+            heavy_slots: Some(cfg.concurrency.max_slots + 1),
+            ..patch.clone()
+        };
+        assert!(validate_override_safety(&too_high, &topo, &ctrl_nom, &cfg).is_err());
 
         let mut crit = nominal_telemetry(1_000);
         crit.memory_pressure = MemoryPressure::Critical;
@@ -629,7 +685,8 @@ mod tests {
 
         let mut fair = nominal_telemetry(1_000);
         fair.thermal_state = ThermalState::Fair;
-        let ctrl_elev = ControllerState::new(&fair, &topo, &cfg);
+        let mut ctrl_elev = ControllerState::new(&fair, &topo, &cfg);
+        ctrl_elev.concurrency.target_limit = 2;
         let b_elev = compute_budget(
             &topo,
             &ctrl_elev,

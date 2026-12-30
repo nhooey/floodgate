@@ -293,15 +293,12 @@ pub fn run_shim(tool: &str, args: &[OsString], opts: ShimInvocationOptions<'_>) 
     };
 
     let classification = classify_with_live_env(tool, args, rule);
-    let class = match classification.decision {
+    let (class, fast_lane_hint) = match classification.decision {
         ShimDecision::Passthrough => {
             return resolve_and_exec_passthrough(tool, args, effective_shim_dir.as_deref());
         }
-        // Fast-lane daemon slot accounting and 10s demotion are wired in Domain 03;
-        // gate with the resolved priority class and shim overrides until then so
-        // jobserver/env rules apply safely without risking overcommit.
-        ShimDecision::FastLane => classification.priority,
-        ShimDecision::Gate(spec) => spec.priority,
+        ShimDecision::FastLane => (classification.priority, true),
+        ShimDecision::Gate(spec) => (spec.priority, false),
     };
 
     let real_bin = match resolve_real_binary_from_env(tool, effective_shim_dir.as_deref()) {
@@ -347,6 +344,7 @@ pub fn run_shim(tool: &str, args: &[OsString], opts: ShimInvocationOptions<'_>) 
         require_ac: false,
         headless_is_idle: true,
         skip_exit_zero: false,
+        fast_lane_hint,
     };
 
     match run_gated_command(&run_opts) {

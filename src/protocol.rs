@@ -1,9 +1,11 @@
 use crate::core::{
-    GateDomainEvent, HardwareTopology, Holder, HolderSummary, HumanIdleReading, JobProvenance,
-    MemoryPressure, PolicyOverrideSet, PowerSource, PressureSignals, PressureState, PriorityClass,
-    QosTier, QueueBlockReason, QueuedRequest, SlotRole, TelemetrySnapshot, ThermalState,
+    AdmissionHoldReason, GateDomainEvent, HardwareTopology, Holder, HolderSummary,
+    HumanIdleReading, JobProvenance, MemoryPressure, PolicyOverrideSet, PowerSource,
+    PressureSignals, PressureState, PriorityClass, QosTier, QueueBlockReason, QueuedRequest,
+    SlotRole, TelemetrySnapshot, ThermalState,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const STATUS_SCHEMA_VERSION: u32 = 2;
 
@@ -25,6 +27,9 @@ pub enum ClientRequest {
         /// Structured job provenance (cwd, repo_root, tool, subcommand, initiator, optional label).
         #[serde(default, skip_serializing_if = "JobProvenance::is_empty")]
         provenance: JobProvenance,
+        /// Optional lane hint indicating the shim classified this command as fast-lane eligible.
+        #[serde(default)]
+        fast_lane_hint: bool,
     },
     ReportChildPid {
         pid: u32,
@@ -182,12 +187,33 @@ pub struct SubscriberSummary {
 pub struct HeavySlotsStatus {
     pub active: usize,
     pub limit: usize,
+    #[serde(default)]
+    pub target_limit: usize,
+    #[serde(default)]
+    pub cooldown_remaining_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_reason: Option<AdmissionHoldReason>,
     pub queued: usize,
     pub cap_override: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimated_slot_duration_ms: Option<u64>,
     pub holders: Vec<Holder>,
     pub queue: Vec<QueuedRequest>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub active_by_repo: BTreeMap<String, usize>,
+}
+
+/// Bounded fast-lane status summary embedded in `status.json`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FastLaneStatus {
+    pub active: usize,
+    pub limit: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holders: Vec<Holder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denylisted_keys: Vec<String>,
 }
 
 /// GNU Make 4.4 FIFO jobserver summary embedded in `status.json`.
@@ -238,6 +264,8 @@ pub struct StatusSnapshot {
     pub socket_path: String,
     pub jobserver_fifo_path: String,
     pub heavy_slots: HeavySlotsStatus,
+    #[serde(default)]
+    pub fast_lane: FastLaneStatus,
     pub jobserver: JobserverStatus,
     pub pressure: PressureStatus,
     #[serde(default)]

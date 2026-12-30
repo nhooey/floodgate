@@ -95,6 +95,9 @@ async fn paused_time_ttl_expiry_restores_caps_and_clears_paused_classes() {
     let mut policy = PolicyConfig::default();
     policy.sampling.warmup = Duration::ZERO;
     policy.budget.normal.heavy_slots = 2;
+    policy.concurrency.min_slots = 2;
+    policy.concurrency.max_slots = 2;
+    policy.concurrency.launch_cooldown = Duration::ZERO;
 
     let telemetry = AdvancingTelemetry::new(FakeTelemetry::nominal_snapshot(1_000), 1_000);
     let shutdown = CancellationToken::new();
@@ -147,6 +150,7 @@ async fn paused_time_ttl_expiry_restores_caps_and_clears_paused_classes() {
         task_epoch_ms: None,
         ancestor_pids: Vec::new(),
         provenance: JobProvenance::default(),
+        fast_lane_hint: false,
     };
     batch_w
         .write_all(format!("{}\n", serde_json::to_string(&batch_req).unwrap()).as_bytes())
@@ -173,6 +177,7 @@ async fn paused_time_ttl_expiry_restores_caps_and_clears_paused_classes() {
         task_epoch_ms: None,
         ancestor_pids: Vec::new(),
         provenance: JobProvenance::default(),
+        fast_lane_hint: false,
     };
     int_w
         .write_all(format!("{}\n", serde_json::to_string(&int_req).unwrap()).as_bytes())

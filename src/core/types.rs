@@ -110,6 +110,7 @@ impl Default for IdleTelemetrySnapshot {
 pub enum SlotRole {
     #[default]
     Primary,
+    FastLane,
     Idle,
 }
 
@@ -117,6 +118,7 @@ impl fmt::Display for SlotRole {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Primary => write!(f, "primary"),
+            Self::FastLane => write!(f, "fast_lane"),
             Self::Idle => write!(f, "idle"),
         }
     }
@@ -413,6 +415,177 @@ pub struct DecompressBands {
     pub pressured: Option<Band>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub critical: Option<Band>,
+}
+
+/// Closed-loop headroom concurrency controller and launch cooldown configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct ConcurrencyConfig {
+    /// Minimum dynamic heavy-slot target when not in an admission hold.
+    pub min_slots: usize,
+    /// Maximum dynamic heavy-slot target allowed under abundant host headroom.
+    pub max_slots: usize,
+    /// Minimum pause after each heavy-slot grant before admitting another heavy job.
+    #[serde(with = "humantime_serde")]
+    pub launch_cooldown: Duration,
+    /// Host CPU utilization ceiling (%) allowing additive +1 slot expansion.
+    pub expand_cpu_max: f64,
+    /// Host CPU utilization floor (%) triggering additive -1 slot contraction.
+    pub shrink_cpu_min: f64,
+    /// Minimum available memory (%) required for additive +1 slot expansion.
+    pub expand_avail_mem_min: f64,
+    /// Available memory (%) below which an immediate 0s admission hold activates.
+    pub hold_avail_mem_max: f64,
+    /// Swap-out rate (MiB/s) at or above which an immediate 0s admission hold activates.
+    pub hold_swapout_mib_per_s: f64,
+    /// Sustained clean-headroom dwell before expanding `target_limit` by +1.
+    #[serde(with = "humantime_serde")]
+    pub expand_dwell: Duration,
+    /// Sustained CPU-saturation dwell before shrinking `target_limit` by -1.
+    #[serde(with = "humantime_serde")]
+    pub shrink_dwell: Duration,
+    /// Sustained clean-telemetry dwell before clearing an admission hold.
+    #[serde(with = "humantime_serde")]
+    pub recovery_dwell: Duration,
+    /// Local holder CPU percentage threshold below which an active holder counts as
+    /// low-CPU / remote-waiting for expansion visibility.
+    pub opaque_worker_cpu_max: f64,
+    /// Per-`(tool, subcommand)` duration estimator ring-buffer window size.
+    pub eta_window: usize,
+    /// Exponential recency decay factor in `(0.0, 1.0]` for duration quantiles.
+    pub eta_decay: f64,
+    /// Fallback ETA duration for unseen `(tool, subcommand)` keys (`0s` disables fallback).
+    #[serde(with = "humantime_serde")]
+    pub eta_default_duration: Duration,
+    /// Maximum concurrent slots reserved for the bounded fast lane.
+    pub fast_lane_max_slots: usize,
+    /// Weighted `p80` threshold below which a non-denylisted key is eligible for the fast lane.
+    #[serde(with = "humantime_serde")]
+    pub fast_lane_threshold: Duration,
+    /// Runtime after which a fast-lane holder automatically demotes into heavy slot accounting.
+    #[serde(with = "humantime_serde")]
+    pub fast_lane_demote_after: Duration,
+    /// Oldest heavy-waiter duration above which fast-lane bypass pauses to prevent starvation.
+    #[serde(with = "humantime_serde")]
+    pub fast_lane_starvation_ceiling: Duration,
+    /// Deficit Round-Robin quantum (heavy grants per repository turn before rotation).
+    pub drr_quantum: usize,
+}
+
+impl ConcurrencyConfig {
+    pub fn launch_cooldown_ms(&self) -> u64 {
+        duration_ms(self.launch_cooldown)
+    }
+
+    pub fn expand_dwell_ms(&self) -> u64 {
+        duration_ms(self.expand_dwell)
+    }
+
+    pub fn shrink_dwell_ms(&self) -> u64 {
+        duration_ms(self.shrink_dwell)
+    }
+
+    pub fn recovery_dwell_ms(&self) -> u64 {
+        duration_ms(self.recovery_dwell)
+    }
+
+    pub fn eta_default_duration_ms(&self) -> u64 {
+        duration_ms(self.eta_default_duration)
+    }
+
+    pub fn fast_lane_threshold_ms(&self) -> u64 {
+        duration_ms(self.fast_lane_threshold)
+    }
+
+    pub fn fast_lane_demote_after_ms(&self) -> u64 {
+        duration_ms(self.fast_lane_demote_after)
+    }
+
+    pub fn fast_lane_starvation_ceiling_ms(&self) -> u64 {
+        duration_ms(self.fast_lane_starvation_ceiling)
+    }
+}
+
+/// Typed reason why the headroom concurrency controller is holding new heavy admissions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdmissionHoldReason {
+    MemoryPressureWarning,
+    MemoryPressureCritical,
+    LowAvailableMemory,
+    SwapoutSurge,
+    ThermalSerious,
+    ThermalCritical,
+}
+
+impl AdmissionHoldReason {
+    /// Whether this hold corresponds to a `Critical` pressure severity (no starvation trickle).
+    pub const fn is_critical(self) -> bool {
+        matches!(self, Self::MemoryPressureCritical | Self::ThermalCritical)
+    }
+}
+
+impl fmt::Display for AdmissionHoldReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MemoryPressureWarning => write!(f, "memory pressure warning"),
+            Self::MemoryPressureCritical => write!(f, "memory pressure critical"),
+            Self::LowAvailableMemory => write!(f, "low available memory"),
+            Self::SwapoutSurge => write!(f, "swap-out surge"),
+            Self::ThermalSerious => write!(f, "thermal state serious"),
+            Self::ThermalCritical => write!(f, "thermal state critical"),
+        }
+    }
+}
+
+/// Pure state of the headroom concurrency controller across ticks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConcurrencyState {
+    /// Current dynamic heavy-slot target in `min_slots..=max_slots`.
+    pub target_limit: usize,
+    /// Active immediate admission hold reason, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_reason: Option<AdmissionHoldReason>,
+    /// Monotonic timestamp (ms) when sustained expansion-headroom dwell began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expand_since_ms: Option<u64>,
+    /// Monotonic timestamp (ms) when sustained CPU-saturation shrink dwell began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shrink_since_ms: Option<u64>,
+    /// Monotonic timestamp (ms) when sustained clean telemetry began while in a hold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_since_ms: Option<u64>,
+    /// Monotonic timestamp (ms) when the pool became completely idle (`active == 0 && queued == 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_since_ms: Option<u64>,
+}
+
+impl ConcurrencyState {
+    pub const fn new(min_slots: usize) -> Self {
+        let initial = if min_slots == 0 { 1 } else { min_slots };
+        Self {
+            target_limit: initial,
+            hold_reason: None,
+            expand_since_ms: None,
+            shrink_since_ms: None,
+            recovery_since_ms: None,
+            idle_since_ms: None,
+        }
+    }
+}
+
+/// Pure workload observation fed into the headroom concurrency controller on each tick.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ConcurrencyObservation {
+    /// Number of currently active heavy-slot holders.
+    pub active_heavy: usize,
+    /// Number of waiting requests in the heavy queue.
+    pub queued_heavy: usize,
+    /// Whether any active heavy holder is an `OpaqueWorker` or has observed local CPU
+    /// at or below `concurrency.opaque_worker_cpu_max`.
+    pub has_low_cpu_or_opaque_holder: bool,
+    /// Monotonic timestamp (ms) of the most recent heavy-slot grant, if any.
+    pub last_heavy_grant_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -732,6 +905,7 @@ impl JobProvenance {
 #[serde(rename_all = "snake_case")]
 pub enum QueueBlockReason {
     SlotsFull,
+    LaunchCooldown,
     PressureHold,
     Warmup,
     SupervisorCap,
@@ -742,6 +916,7 @@ impl fmt::Display for QueueBlockReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SlotsFull => write!(f, "slots_full"),
+            Self::LaunchCooldown => write!(f, "launch_cooldown"),
             Self::PressureHold => write!(f, "pressure_hold"),
             Self::Warmup => write!(f, "warmup"),
             Self::SupervisorCap => write!(f, "supervisor_cap"),
@@ -859,11 +1034,12 @@ impl SupervisorPolicyConfig {
     }
 }
 
-/// Policy configuration for the EWMA hysteresis controller and resource budgeter.
+/// Policy configuration for the headroom concurrency controller and resource budgeter.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct PolicyConfig {
     pub sampling: SamplingConfig,
+    pub concurrency: ConcurrencyConfig,
     pub memory: MemoryPolicyConfig,
     pub thermal: ThermalPolicyConfig,
     pub hysteresis: HysteresisConfig,

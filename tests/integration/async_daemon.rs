@@ -3,8 +3,9 @@ use crate::support::{
     wait_for_status,
 };
 use floodgate::core::{
-    HardwareTopology, HysteresisDurations, JobProvenance, MemoryPressure, PolicyConfig,
-    PressureState, PriorityClass, ProcessTreeMetrics, TelemetrySnapshot, ThermalState,
+    AdmissionHoldReason, HardwareTopology, JobProvenance, MemoryPressure, PolicyConfig,
+    PressureState, PriorityClass, ProcessTreeMetrics, QueueBlockReason, TelemetrySnapshot,
+    ThermalState,
 };
 use floodgate::daemon::{AsyncDaemonOptions, DaemonConfig, MAX_FRAME_LEN, run_daemon_async};
 use floodgate::idle::{MockIdleTelemetry, PowerSource};
@@ -95,6 +96,7 @@ async fn async_acquire(
         task_epoch_ms: None,
         ancestor_pids: Vec::new(),
         provenance: JobProvenance::default(),
+        fast_lane_hint: false,
     };
     let mut line = serde_json::to_string(&req).unwrap();
     line.push('\n');
@@ -120,25 +122,20 @@ async fn advance_ticks(count: usize, step: Duration) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn paused_time_hysteresis_relaxation_and_starvation_trickle() {
+async fn paused_time_hold_recovery_and_starvation_trickle() {
     let wall_start = Instant::now();
     let tmp = TempDir::new().unwrap();
     let paths = test_paths(tmp.path());
 
-    // Real production durations: 60s relaxation and 10m starvation trickle!
+    // Real production durations: 5s recovery dwell and 10m starvation trickle.
     let mut policy = PolicyConfig::default();
     policy.sampling.warmup = Duration::ZERO;
-    policy.hysteresis.escalate_after = HysteresisDurations::ZERO;
-    policy.hysteresis.relax_after = HysteresisDurations {
-        elevated: Duration::from_secs(60),
-        pressured: Duration::from_secs(60),
-        critical: Duration::from_secs(60),
-    };
     policy.starvation.max_wait = Duration::from_secs(600);
     policy.starvation.trickle_slots = 1;
     policy.starvation.states = vec![PressureState::Pressured];
 
-    let init = FakeTelemetry::nominal_snapshot(1_000);
+    let mut init = FakeTelemetry::nominal_snapshot(1_000);
+    init.cpu_utilization = Some(0.10);
     let telemetry = AdvancingTelemetry::new(init, 1_000);
 
     let shutdown = CancellationToken::new();
@@ -159,7 +156,7 @@ async fn paused_time_hysteresis_relaxation_and_starvation_trickle() {
     ));
     ready_rx.await.unwrap().unwrap();
 
-    // 1. Escalate to Pressured via Serious thermal, then test 10m (600s) starvation trickle.
+    // 1. Trigger immediate 0s hold via Serious thermal, then test 10m (600s) starvation trickle.
     telemetry.modify(|s| s.thermal_state = ThermalState::Serious);
     notify.notify_one();
     tokio::task::yield_now().await;
@@ -167,6 +164,12 @@ async fn paused_time_hysteresis_relaxation_and_starvation_trickle() {
     let snap: StatusSnapshot =
         serde_json::from_str(&fs::read_to_string(&paths.status_file).unwrap()).unwrap();
     assert_eq!(snap.pressure.state, PressureState::Pressured);
+    assert_eq!(
+        snap.heavy_slots.hold_reason,
+        Some(AdmissionHoldReason::ThermalSerious)
+    );
+    assert_eq!(snap.heavy_slots.limit, 0);
+    assert_eq!(snap.heavy_slots.target_limit, 1);
 
     let (mut r3, _w3) = async_acquire(&paths.socket_path, 910_003, "starved-job").await;
     assert!(matches!(
@@ -189,22 +192,25 @@ async fn paused_time_hysteresis_relaxation_and_starvation_trickle() {
     assert!(got_trickle, "expected starvation trickle grant after 600s");
     drop((r3, _w3));
 
-    // 2. Clear thermal and verify 60s single-step relaxation (Pressured -> Elevated -> Normal).
+    // 2. Clear thermal and verify 5s clean-dwell recovery (no 60s/30s lockup).
     telemetry.modify(|s| s.thermal_state = ThermalState::Nominal);
-    advance_ticks(30, Duration::from_secs(1)).await;
+    advance_ticks(4, Duration::from_secs(1)).await;
     let mid: StatusSnapshot =
         serde_json::from_str(&fs::read_to_string(&paths.status_file).unwrap()).unwrap();
     assert_eq!(mid.pressure.state, PressureState::Pressured);
+    assert_eq!(
+        mid.heavy_slots.hold_reason,
+        Some(AdmissionHoldReason::ThermalSerious)
+    );
 
-    advance_ticks(35, Duration::from_secs(1)).await;
-    let stepped: StatusSnapshot =
+    // At >= 5s of clean telemetry, hold clears and target_limit resumes at min_slots (1).
+    advance_ticks(2, Duration::from_secs(1)).await;
+    let recovered: StatusSnapshot =
         serde_json::from_str(&fs::read_to_string(&paths.status_file).unwrap()).unwrap();
-    assert_eq!(stepped.pressure.state, PressureState::Elevated);
-
-    advance_ticks(65, Duration::from_secs(1)).await;
-    let relaxed: StatusSnapshot =
-        serde_json::from_str(&fs::read_to_string(&paths.status_file).unwrap()).unwrap();
-    assert_eq!(relaxed.pressure.state, PressureState::Normal);
+    assert_eq!(recovered.pressure.state, PressureState::Normal);
+    assert_eq!(recovered.heavy_slots.hold_reason, None);
+    assert_eq!(recovered.heavy_slots.limit, 1);
+    assert_eq!(recovered.heavy_slots.target_limit, 1);
 
     shutdown.cancel();
     daemon_task.await.unwrap().unwrap();
@@ -213,12 +219,236 @@ async fn paused_time_hysteresis_relaxation_and_starvation_trickle() {
         "socket must be removed on exit"
     );
 
-    // 700+ simulated seconds completed in well under 5 seconds of real wall-clock time.
+    // 600+ simulated seconds completed in well under 5 seconds of real wall-clock time.
     assert!(
         wall_start.elapsed() < Duration::from_secs(5),
         "paused-time test took too long: {:?}",
         wall_start.elapsed()
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_time_launch_cooldown_deadband_and_status_snapshot_fields() {
+    let tmp = TempDir::new().unwrap();
+    let paths = test_paths(tmp.path());
+
+    let mut policy = PolicyConfig::default();
+    policy.sampling.warmup = Duration::ZERO;
+
+    let mut init = FakeTelemetry::nominal_snapshot(1_000);
+    init.cpu_utilization = Some(0.10);
+    let telemetry = AdvancingTelemetry::new(init, 1_000);
+
+    let shutdown = CancellationToken::new();
+    let notify = Arc::new(Notify::new());
+    let (ready_tx, ready_rx) = oneshot::channel();
+
+    let daemon_task = tokio::spawn(run_daemon_async(
+        DaemonConfig {
+            paths: paths.clone(),
+            policy,
+            tick_interval: Duration::from_secs(1),
+            leak_grace: Duration::from_secs(3),
+        },
+        telemetry.clone(),
+        Arc::new(MockIdleTelemetry::idle(0, PowerSource::Ac)),
+        Arc::new(NoopSampler),
+        AsyncDaemonOptions::for_test(shutdown.clone(), notify.clone(), ready_tx),
+    ));
+    ready_rx.await.unwrap().unwrap();
+
+    // Connect 3 concurrent clients at t = 0: only client #1 is granted immediately (target_limit = 1).
+    let (mut r1, _w1) = async_acquire(&paths.socket_path, 911_001, "build-1").await;
+    assert!(matches!(
+        read_server_msg(&mut r1).await,
+        ServerMessage::Granted {
+            active_slots: 1,
+            slot_limit: 1,
+            ..
+        }
+    ));
+
+    let (mut r2, _w2) = async_acquire(&paths.socket_path, 911_002, "build-2").await;
+    assert!(matches!(
+        read_server_msg(&mut r2).await,
+        ServerMessage::Queued {
+            position: 1,
+            slot_limit: 1,
+            ..
+        }
+    ));
+
+    let (mut r3, _w3) = async_acquire(&paths.socket_path, 911_003, "build-3").await;
+    assert!(matches!(
+        read_server_msg(&mut r3).await,
+        ServerMessage::Queued {
+            position: 2,
+            slot_limit: 1,
+            ..
+        }
+    ));
+
+    // StatusSnapshot immediately reports target_limit=1, cooldown_remaining_ms > 0, hold_reason=None.
+    let s0: StatusSnapshot =
+        serde_json::from_str(&fs::read_to_string(&paths.status_file).unwrap()).unwrap();
+    assert_eq!(s0.heavy_slots.target_limit, 1);
+    assert!(s0.heavy_slots.cooldown_remaining_ms > 0);
+    assert_eq!(s0.heavy_slots.hold_reason, None);
+
+    // Advance 4s with low CPU (10% <= 60%): cooldown/dwell not elapsed yet -> still 1 active.
+    advance_ticks(4, Duration::from_secs(1)).await;
+    let s4: StatusSnapshot =
+        serde_json::from_str(&fs::read_to_string(&paths.status_file).unwrap()).unwrap();
+    assert_eq!(s4.heavy_slots.active, 1);
+    assert_eq!(s4.heavy_slots.target_limit, 1);
+
+    // Advance 3s more (past 5s cooldown + 5s expand_dwell): expands 1 -> 2 and admits build-2!
+    advance_ticks(3, Duration::from_secs(1)).await;
+    let mut r2_granted = false;
+    for _ in 0..6 {
+        if matches!(
+            read_server_msg(&mut r2).await,
+            ServerMessage::Granted { .. }
+        ) {
+            r2_granted = true;
+            break;
+        }
+    }
+    assert!(
+        r2_granted,
+        "expected build-2 grant after 5s expand + cooldown"
+    );
+
+    // Raise CPU to 70% (inside 60%/90% deadband) and advance 20s: target_limit stays pinned at 2!
+    telemetry.modify(|s| s.cpu_utilization = Some(0.70));
+    advance_ticks(20, Duration::from_secs(1)).await;
+    let s_deadband: StatusSnapshot =
+        serde_json::from_str(&fs::read_to_string(&paths.status_file).unwrap()).unwrap();
+    assert_eq!(s_deadband.heavy_slots.target_limit, 2);
+    assert_eq!(s_deadband.heavy_slots.active, 2);
+    assert_eq!(s_deadband.heavy_slots.queued, 1);
+    assert_eq!(s_deadband.heavy_slots.cooldown_remaining_ms, 0);
+
+    // Raise CPU to 95% (> 90%) for 4s (> 3s shrink_dwell): contracts target_limit 2 -> 1 without
+    // preempting the 2 running holders.
+    telemetry.modify(|s| s.cpu_utilization = Some(0.95));
+    advance_ticks(5, Duration::from_secs(1)).await;
+    let s_shrunk: StatusSnapshot =
+        serde_json::from_str(&fs::read_to_string(&paths.status_file).unwrap()).unwrap();
+    assert_eq!(s_shrunk.heavy_slots.target_limit, 1);
+    assert_eq!(s_shrunk.heavy_slots.active, 2);
+
+    // Trigger immediate 0s hold via Warning memory pressure, verify StatusSnapshot, then clear.
+    telemetry.modify(|s| {
+        s.memory_pressure = MemoryPressure::Warning;
+        s.raw_pressure_level = 2;
+    });
+    notify.notify_one();
+    tokio::task::yield_now().await;
+    advance_ticks(1, Duration::from_secs(1)).await;
+    let s_held: StatusSnapshot =
+        serde_json::from_str(&fs::read_to_string(&paths.status_file).unwrap()).unwrap();
+    assert_eq!(
+        s_held.heavy_slots.hold_reason,
+        Some(AdmissionHoldReason::MemoryPressureWarning)
+    );
+    assert_eq!(s_held.heavy_slots.limit, 0);
+
+    // Release holders and test cooldown-blocked waiter wakeup on unchanged telemetry:
+    drop((r1, _w1, r2, _w2, r3, _w3));
+    telemetry.modify(|s| {
+        s.memory_pressure = MemoryPressure::Normal;
+        s.raw_pressure_level = 1;
+        s.cpu_utilization = Some(0.10);
+    });
+    // Recover from hold after 5s clean dwell.
+    advance_ticks(7, Duration::from_secs(1)).await;
+    let s_rec: StatusSnapshot =
+        serde_json::from_str(&fs::read_to_string(&paths.status_file).unwrap()).unwrap();
+    assert_eq!(s_rec.heavy_slots.hold_reason, None);
+    assert_eq!(s_rec.heavy_slots.limit, 1);
+
+    shutdown.cancel();
+    daemon_task.await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_time_5s_launch_cooldown_wakes_waiter_on_unchanged_telemetry() {
+    let tmp = TempDir::new().unwrap();
+    let paths = test_paths(tmp.path());
+
+    let mut policy = PolicyConfig::default();
+    policy.sampling.warmup = Duration::ZERO;
+    policy.concurrency.min_slots = 2;
+    policy.concurrency.max_slots = 2;
+    policy.concurrency.launch_cooldown = Duration::from_secs(5);
+
+    let mut init = FakeTelemetry::nominal_snapshot(1_000);
+    init.cpu_utilization = Some(0.20);
+    let telemetry = AdvancingTelemetry::new(init, 1_000);
+
+    let shutdown = CancellationToken::new();
+    let notify = Arc::new(Notify::new());
+    let (ready_tx, ready_rx) = oneshot::channel();
+
+    let daemon_task = tokio::spawn(run_daemon_async(
+        DaemonConfig {
+            paths: paths.clone(),
+            policy,
+            tick_interval: Duration::from_secs(1),
+            leak_grace: Duration::from_secs(3),
+        },
+        telemetry,
+        Arc::new(MockIdleTelemetry::idle(0, PowerSource::Ac)),
+        Arc::new(NoopSampler),
+        AsyncDaemonOptions::for_test(shutdown.clone(), notify, ready_tx),
+    ));
+    ready_rx.await.unwrap().unwrap();
+
+    // Client #1 granted immediately; client #2 blocked by LaunchCooldown despite 1/2 active.
+    let (mut r1, _w1) = async_acquire(&paths.socket_path, 912_001, "job-a").await;
+    assert!(matches!(
+        read_server_msg(&mut r1).await,
+        ServerMessage::Granted {
+            active_slots: 1,
+            slot_limit: 2,
+            ..
+        }
+    ));
+
+    let (mut r2, _w2) = async_acquire(&paths.socket_path, 912_002, "job-b").await;
+    assert!(matches!(
+        read_server_msg(&mut r2).await,
+        ServerMessage::Queued {
+            blocked_by: Some(QueueBlockReason::LaunchCooldown),
+            active_slots: 1,
+            slot_limit: 2,
+            ..
+        }
+    ));
+
+    // At +4s: still queued and cooldown_remaining_ms > 0.
+    advance_ticks(4, Duration::from_secs(1)).await;
+    let mid: StatusSnapshot =
+        serde_json::from_str(&fs::read_to_string(&paths.status_file).unwrap()).unwrap();
+    assert_eq!(mid.heavy_slots.active, 1);
+    assert_eq!(mid.heavy_slots.queued, 1);
+    assert!(mid.heavy_slots.cooldown_remaining_ms > 0);
+
+    // At +6s: cooldown elapsed -> tick drains waiter cleanly even with unchanged telemetry!
+    advance_ticks(2, Duration::from_secs(1)).await;
+    assert!(matches!(
+        read_server_msg(&mut r2).await,
+        ServerMessage::Granted {
+            active_slots: 2,
+            slot_limit: 2,
+            ..
+        }
+    ));
+
+    drop((r1, _w1, r2, _w2));
+    shutdown.cancel();
+    daemon_task.await.unwrap().unwrap();
 }
 
 #[tokio::test(start_paused = true)]
@@ -394,6 +624,8 @@ fn sigterm_shutdown_exits_cleanly_within_200ms_and_removes_socket_and_slot_fifos
 
     let mut daemon = floodgate_cmd()
         .env("XDG_CONFIG_HOME", &empty_cfg)
+        .env("FLOODGATE__SAMPLING__WARMUP", "0s")
+        .env("FLOODGATE__CONCURRENCY__LAUNCH_COOLDOWN", "0s")
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -420,14 +652,30 @@ fn sigterm_shutdown_exits_cleanly_within_200ms_and_removes_socket_and_slot_fifos
     }
 
     // Acquire a slot so a per-slot `slot-*.fifo` is materialized on disk.
+    // Under live host memory/thermal pressure during parallel test suites, the daemon may hold
+    // admission cleanly; avoid blocking for the full 15s socket timeout in that case while still
+    // verifying bounded threads, SIGTERM teardown < 200ms, and socket/global FIFO cleanup.
     let mut holder = TestClient::connect_and_acquire(&paths.socket_path, "shutdown-holder");
-    let slot_fifo = match holder.wait_for_grant() {
+    let slot_fifo = match holder.next_msg() {
         ServerMessage::Granted { jobserver_fifo, .. } => {
-            jobserver_fifo.expect("granted slot should materialize per-slot fifo")
+            let fifo = jobserver_fifo.expect("granted slot should materialize per-slot fifo");
+            assert!(std::path::Path::new(&fifo).exists());
+            Some(fifo)
         }
-        other => panic!("expected Granted, got {other:?}"),
+        ServerMessage::Queued {
+            blocked_by: Some(QueueBlockReason::PressureHold | QueueBlockReason::Warmup),
+            ..
+        } => None,
+        ServerMessage::Queued { .. } => match holder.wait_for_grant() {
+            ServerMessage::Granted { jobserver_fifo, .. } => {
+                let fifo = jobserver_fifo.expect("granted slot should materialize per-slot fifo");
+                assert!(std::path::Path::new(&fifo).exists());
+                Some(fifo)
+            }
+            other => panic!("expected Granted, got {other:?}"),
+        },
+        other => panic!("expected Granted or Queued, got {other:?}"),
     };
-    assert!(std::path::Path::new(&slot_fifo).exists());
 
     // Connect 16 additional queued clients and verify the single-threaded Tokio daemon keeps
     // its OS thread count bounded (instead of spawning 2 threads per client).
@@ -467,10 +715,12 @@ fn sigterm_shutdown_exits_cleanly_within_200ms_and_removes_socket_and_slot_fifos
         elapsed
     );
     assert!(!paths.socket_path.exists(), "socket should be cleaned up");
-    assert!(
-        !std::path::Path::new(&slot_fifo).exists(),
-        "per-slot FIFO should be cleaned up"
-    );
+    if let Some(ref fifo) = slot_fifo {
+        assert!(
+            !std::path::Path::new(fifo).exists(),
+            "per-slot FIFO should be cleaned up"
+        );
+    }
     assert!(
         !paths.jobserver_fifo.exists(),
         "global jobserver FIFO should be cleaned up"

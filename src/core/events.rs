@@ -30,7 +30,7 @@ impl GateDomainEvent {
     }
 }
 
-/// Compact 9-event canonical domain taxonomy emitted by the daemon.
+/// Compact 10-event canonical domain taxonomy emitted by the daemon.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub enum GateEventPayload {
@@ -135,6 +135,20 @@ pub enum GateEventPayload {
         in_use: usize,
         target: usize,
     },
+    #[serde(rename = "fast_lane.demoted")]
+    FastLaneDemoted {
+        slot_id: u64,
+        pid: u32,
+        priority_class: PriorityClass,
+        command: String,
+        key: String,
+        elapsed_ms: u64,
+        demote_after_ms: u64,
+        active_heavy_slots: usize,
+        heavy_slot_limit: usize,
+        #[serde(default, skip_serializing_if = "JobProvenance::is_empty")]
+        provenance: JobProvenance,
+    },
     #[serde(rename = "supervisor.changed")]
     SupervisorChanged {
         action: String,
@@ -155,6 +169,7 @@ impl GateEventPayload {
             Self::QueueWaitExceeded { .. } => "queue.wait_exceeded",
             Self::QueueDepthCrossed { .. } => "queue.depth_crossed",
             Self::JobserverLeaksRecovered { .. } => "jobserver.leaks_recovered",
+            Self::FastLaneDemoted { .. } => "fast_lane.demoted",
             Self::SupervisorChanged { .. } => "supervisor.changed",
         }
     }
@@ -456,11 +471,20 @@ mod tests {
         };
         let budget = ResourceBudget {
             heavy_slot_limit: 2,
+            target_limit: 2,
+            launch_cooldown_ms: 0,
+            hold_reason: None,
             jobserver_token_target: 8,
             fifo_tokens: 7,
             recommended_qos: QosTier::Default,
             admission_block_reason: None,
             paused_classes: BTreeSet::new(),
+            eta_default_duration_ms: 0,
+            fast_lane_max_slots: 0,
+            fast_lane_threshold_ms: 5_000,
+            fast_lane_demote_after_ms: 10_000,
+            fast_lane_starvation_ceiling_ms: 60_000,
+            drr_quantum: 1,
         };
 
         let mut state = GateState::new();

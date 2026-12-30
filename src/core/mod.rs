@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod budget;
+pub mod duration;
 pub mod events;
 pub mod idle_gate;
 pub mod pressure;
@@ -13,6 +14,7 @@ pub use budget::{
     AdmissionBlockReason, ExpiredOverride, OverrideLease, OverridePatch, PolicyOverrideSet,
     ResourceBudget, compute_budget, validate_override_safety,
 };
+pub use duration::{DEFAULT_ETA_DECAY, DEFAULT_ETA_WINDOW, DurationEstimator, duration_key};
 pub use events::{
     DEFAULT_EVENT_RING_CAPACITY, EVENT_SCHEMA_VERSION, EventEpisodeTracker, EventRingBuffer,
     GateDomainEvent, GateEventPayload, ReplaySlice,
@@ -22,14 +24,15 @@ pub use idle_gate::{
 };
 pub use pressure::{
     ControllerState, CounterSnapshot, PressureSignals, RateEwma, SignalLevels, step,
+    step_with_observation,
 };
 pub use query::{
     CompiledEventQuery, KNOWN_EVENT_IDENTIFIERS, QueryCompileError, SubscriberCooldown,
 };
 pub use scheduler::{
-    GateEvent, GateState, Holder, HolderSummary, QueuedRequest, compute_jobserver_delta,
-    compute_leaked_tokens, compute_queue_block_reason, effective_priority_rank, format_wait_reason,
-    queue_sort_key, update_holder_health,
+    DemotedHolder, FastLanePauseReason, GateEvent, GateState, Holder, HolderSummary, QueuedRequest,
+    RepoFairnessState, compute_jobserver_delta, compute_leaked_tokens, compute_queue_block_reason,
+    effective_priority_rank, format_wait_reason, queue_sort_key, update_holder_health,
 };
 pub use shim_classify::{
     DEFAULT_NIX_STORE_PREFIX, GateSpec, MAX_SYMLINK_HOPS, ParsedFlag, ParsedToolArgs, PathProbe,
@@ -40,7 +43,8 @@ pub use shim_classify::{
     parse_tool_args, resolve_bounded_path, resolve_priority_class,
 };
 pub use types::{
-    Band, BudgetPolicyConfig, CpuTicks, DecompressBands, EventsPolicyConfig, HardwareTopology,
+    AdmissionHoldReason, Band, BudgetPolicyConfig, ConcurrencyConfig, ConcurrencyObservation,
+    ConcurrencyState, CpuTicks, DecompressBands, EventsPolicyConfig, HardwareTopology,
     HealthPolicyConfig, HolderHealth, HolderStallState, HumanIdleReading, HysteresisConfig,
     HysteresisDurations, IdleTelemetrySnapshot, JobProvenance, KernelLevelConfig,
     MemoryPolicyConfig, MemoryPressure, PolicyConfig, PowerSource, PressureState, PriorityClass,

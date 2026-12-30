@@ -15,7 +15,9 @@ use tempfile::TempDir;
 fn subscribe_cli_once_jsonl_filters_slot_released_wait_and_duration() {
     let tmp = TempDir::new().unwrap();
     let telemetry = FakeTelemetry::nominal();
-    let policy = fast_test_policy(1);
+    let mut policy = fast_test_policy(1);
+    // Disable fast lane so the second `true` queues behind `blocker-holder` to exercise `wait > 100ms`.
+    policy.concurrency.fast_lane_max_slots = 0;
     let (paths, handle) =
         start_test_daemon_with_policy(&tmp, telemetry, policy, Duration::from_millis(50));
     let bin = env!("CARGO_BIN_EXE_floodgate");
@@ -366,4 +368,249 @@ fn flood_300_events_past_paused_subscriber_isolates_admission_and_reports_lagged
     drop(paused_reader);
     let _ = test_paths(tmp.path());
     handle.stop().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn fast_lane_demotes_at_10s_emits_event_and_denylists_key() {
+    use floodgate::core::{
+        HardwareTopology, JobProvenance, PolicyConfig, PriorityClass, ProcessTreeMetrics, SlotRole,
+        TelemetrySnapshot,
+    };
+    use floodgate::daemon::{AsyncDaemonOptions, DaemonConfig, run_daemon_async};
+    use floodgate::idle::{MockIdleTelemetry, PowerSource};
+    use floodgate::process_tree::ProcessTreeSampler;
+    use floodgate::protocol::StatusSnapshot;
+    use floodgate::telemetry::TelemetrySource;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
+    use tokio::net::UnixStream as TokioUnixStream;
+    use tokio::sync::{Notify, oneshot};
+    use tokio_util::sync::CancellationToken;
+
+    struct NoopSampler;
+    impl ProcessTreeSampler for NoopSampler {
+        fn sample_tree(&self, _root_pid: u32, _now_ms: u64) -> Option<ProcessTreeMetrics> {
+            None
+        }
+    }
+
+    struct AdvTel {
+        topo: HardwareTopology,
+        state: Mutex<TelemetrySnapshot>,
+    }
+    impl TelemetrySource for AdvTel {
+        fn topology(&self) -> HardwareTopology {
+            self.topo
+        }
+        fn sample(&self) -> TelemetrySnapshot {
+            let mut guard = self.state.lock().unwrap();
+            let snap = *guard;
+            guard.timestamp_ms += 1_000;
+            snap
+        }
+        fn count_active_build_processes(&self) -> usize {
+            0
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let paths = test_paths(tmp.path());
+    let mut policy = PolicyConfig::default();
+    policy.sampling.warmup = Duration::ZERO;
+    policy.concurrency.min_slots = 1;
+    policy.concurrency.max_slots = 1;
+    policy.concurrency.launch_cooldown = Duration::ZERO;
+    policy.concurrency.fast_lane_max_slots = 1;
+    policy.concurrency.fast_lane_demote_after = Duration::from_secs(10);
+
+    let telemetry = Arc::new(AdvTel {
+        topo: HardwareTopology {
+            perf_cores: 8,
+            efficiency_cores: 4,
+            total_memory_bytes: 32 * crate::support::GIB,
+        },
+        state: Mutex::new(FakeTelemetry::nominal_snapshot(1_000)),
+    });
+    let shutdown = CancellationToken::new();
+    let notify = Arc::new(Notify::new());
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let daemon_task = tokio::spawn(run_daemon_async(
+        DaemonConfig {
+            paths: paths.clone(),
+            policy,
+            tick_interval: Duration::from_secs(1),
+            leak_grace: Duration::from_secs(3),
+        },
+        telemetry,
+        Arc::new(MockIdleTelemetry::idle(0, PowerSource::Ac)),
+        Arc::new(NoopSampler),
+        AsyncDaemonOptions::for_test(shutdown.clone(), notify, ready_tx),
+    ));
+    ready_rx.await.unwrap().unwrap();
+
+    // Subscribe specifically to `fast_lane.demoted` with CEL filter.
+    let sub_stream = TokioUnixStream::connect(&paths.socket_path).await.unwrap();
+    let (sub_r, mut sub_w) = sub_stream.into_split();
+    let mut sub_reader = TokioBufReader::new(sub_r);
+    let sub_req = serde_json::to_string(&ClientRequest::Subscribe {
+        where_expr: Some(r#"kind == "fast_lane.demoted" && key == "cargo:check""#.to_string()),
+        since_seq: None,
+        cooldown_ms: 0,
+    })
+    .unwrap();
+    sub_w
+        .write_all(format!("{sub_req}\n").as_bytes())
+        .await
+        .unwrap();
+    sub_w.flush().await.unwrap();
+    let mut line = String::new();
+    sub_reader.read_line(&mut line).await.unwrap();
+    assert!(matches!(
+        serde_json::from_str::<ServerMessage>(line.trim()).unwrap(),
+        ServerMessage::Subscribed { .. }
+    ));
+
+    // Occupy the single heavy slot.
+    let heavy_stream = TokioUnixStream::connect(&paths.socket_path).await.unwrap();
+    let (heavy_r, mut heavy_w) = heavy_stream.into_split();
+    let mut heavy_reader = TokioBufReader::new(heavy_r);
+    let heavy_req = ClientRequest::Acquire {
+        pid: 930_001,
+        command: "cargo build".to_string(),
+        priority_class: PriorityClass::Normal,
+        task_epoch_ms: None,
+        ancestor_pids: Vec::new(),
+        provenance: JobProvenance {
+            tool: Some("cargo".to_string()),
+            subcommand: Some("build".to_string()),
+            ..JobProvenance::default()
+        },
+        fast_lane_hint: false,
+    };
+    heavy_w
+        .write_all(format!("{}\n", serde_json::to_string(&heavy_req).unwrap()).as_bytes())
+        .await
+        .unwrap();
+    line.clear();
+    heavy_reader.read_line(&mut line).await.unwrap();
+    assert!(matches!(
+        serde_json::from_str::<ServerMessage>(line.trim()).unwrap(),
+        ServerMessage::Granted {
+            role: SlotRole::Primary,
+            ..
+        }
+    ));
+
+    // Acquire a rogue fast-lane job.
+    let rogue_stream = TokioUnixStream::connect(&paths.socket_path).await.unwrap();
+    let (rogue_r, mut rogue_w) = rogue_stream.into_split();
+    let mut rogue_reader = TokioBufReader::new(rogue_r);
+    let rogue_req = ClientRequest::Acquire {
+        pid: 930_002,
+        command: "cargo check --rogue".to_string(),
+        priority_class: PriorityClass::Normal,
+        task_epoch_ms: None,
+        ancestor_pids: Vec::new(),
+        provenance: JobProvenance {
+            tool: Some("cargo".to_string()),
+            subcommand: Some("check".to_string()),
+            ..JobProvenance::default()
+        },
+        fast_lane_hint: true,
+    };
+    rogue_w
+        .write_all(format!("{}\n", serde_json::to_string(&rogue_req).unwrap()).as_bytes())
+        .await
+        .unwrap();
+    line.clear();
+    rogue_reader.read_line(&mut line).await.unwrap();
+    assert!(matches!(
+        serde_json::from_str::<ServerMessage>(line.trim()).unwrap(),
+        ServerMessage::Granted {
+            role: SlotRole::FastLane,
+            ..
+        }
+    ));
+
+    // Advance 11 ticks past the 10s demotion timer.
+    for _ in 0..11 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+
+    // Subscriber must receive the `fast_lane.demoted` event.
+    line.clear();
+    sub_reader.read_line(&mut line).await.unwrap();
+    match serde_json::from_str::<ServerMessage>(line.trim()).unwrap() {
+        ServerMessage::Event { event } => {
+            assert_eq!(event.kind(), "fast_lane.demoted");
+            match event.payload {
+                GateEventPayload::FastLaneDemoted {
+                    key,
+                    active_heavy_slots,
+                    heavy_slot_limit,
+                    ..
+                } => {
+                    assert_eq!(key, "cargo:check");
+                    assert_eq!(active_heavy_slots, 2);
+                    assert_eq!(heavy_slot_limit, 1);
+                }
+                other => panic!("expected FastLaneDemoted, got {other:?}"),
+            }
+        }
+        other => panic!("expected Event, got {other:?}"),
+    }
+
+    // status.json shows fast lane cleared, rogue holder demoted into heavy slots, and key denylisted.
+    let snap: StatusSnapshot =
+        serde_json::from_str(&std::fs::read_to_string(&paths.status_file).unwrap()).unwrap();
+    assert_eq!(snap.fast_lane.active, 0);
+    assert_eq!(snap.heavy_slots.active, 2);
+    assert!(
+        snap.fast_lane
+            .denylisted_keys
+            .contains(&"cargo:check".to_string())
+    );
+
+    // A second `cargo:check` with fast_lane_hint is now queued instead of entering fast lane.
+    let denied_stream = TokioUnixStream::connect(&paths.socket_path).await.unwrap();
+    let (denied_r, mut denied_w) = denied_stream.into_split();
+    let mut denied_reader = TokioBufReader::new(denied_r);
+    let denied_req = ClientRequest::Acquire {
+        pid: 930_003,
+        command: "cargo check --second".to_string(),
+        priority_class: PriorityClass::Normal,
+        task_epoch_ms: None,
+        ancestor_pids: Vec::new(),
+        provenance: JobProvenance {
+            tool: Some("cargo".to_string()),
+            subcommand: Some("check".to_string()),
+            ..JobProvenance::default()
+        },
+        fast_lane_hint: true,
+    };
+    denied_w
+        .write_all(format!("{}\n", serde_json::to_string(&denied_req).unwrap()).as_bytes())
+        .await
+        .unwrap();
+    line.clear();
+    denied_reader.read_line(&mut line).await.unwrap();
+    assert!(matches!(
+        serde_json::from_str::<ServerMessage>(line.trim()).unwrap(),
+        ServerMessage::Queued { .. }
+    ));
+
+    // Dropping the demoted rogue client releases cleanly without double-release or deadlock.
+    drop((
+        denied_reader,
+        denied_w,
+        rogue_reader,
+        rogue_w,
+        heavy_reader,
+        heavy_w,
+        sub_reader,
+        sub_w,
+    ));
+    shutdown.cancel();
+    daemon_task.await.unwrap().unwrap();
 }

@@ -4,7 +4,7 @@ use crate::core::{
     ControllerState, EventEpisodeTracker, EventRingBuffer, GateDomainEvent, GateEvent,
     GateEventPayload, GateState, HardwareTopology, IdleAdmissionRequest, IdleTelemetrySnapshot,
     JobProvenance, OverridePatch, PriorityClass, QueuedRequest, ReplaySlice, ResourceBudget,
-    SlotRole, TelemetrySnapshot, compute_budget, step, validate_override_safety,
+    SlotRole, TelemetrySnapshot, compute_budget, step_with_observation, validate_override_safety,
 };
 use crate::jobserver::FifoJobserver;
 use crate::process_tree::ProcessTreeSampler;
@@ -56,6 +56,7 @@ pub(crate) enum DaemonCommand {
         task_epoch_ms: Option<u64>,
         ancestor_pids: Vec<u32>,
         provenance: JobProvenance,
+        fast_lane_hint: bool,
         outbox: ClientOutbox,
     },
     ReportChildPid {
@@ -334,7 +335,13 @@ impl DaemonActor {
                         self.state = self.state.set_holder_fifo_path(*id, fifo_str.clone());
                         granted_fifos.insert(*id, fifo_str);
                     }
-                    if let Some(holder) = self.state.active_holders.iter().find(|h| h.id == *id) {
+                    if let Some(holder) = self
+                        .state
+                        .active_holders
+                        .iter()
+                        .chain(self.state.fast_lane_holders.iter())
+                        .find(|h| h.id == *id)
+                    {
                         let payload = GateEventPayload::SlotGranted {
                             slot_id: holder.id,
                             pid: holder.pid,
@@ -419,6 +426,7 @@ impl DaemonActor {
                 task_epoch_ms,
                 ancestor_pids,
                 provenance,
+                fast_lane_hint,
                 mut outbox,
             } => {
                 if let Some(ancestor) = self.state.find_ancestor_holder(&ancestor_pids) {
@@ -455,6 +463,7 @@ impl DaemonActor {
                     task_epoch_ms: resolved_epoch,
                     provenance,
                     blocked_by: None,
+                    fast_lane_hint,
                 };
                 let new_budget = compute_budget(
                     &self.topology,
@@ -502,6 +511,7 @@ impl DaemonActor {
                     task_epoch_ms: ts_ms,
                     provenance: provenance.clone(),
                     blocked_by: None,
+                    fast_lane_hint: false,
                 };
                 let new_budget = compute_budget(
                     &self.topology,
@@ -578,6 +588,13 @@ impl DaemonActor {
                     .iter()
                     .find(|h| h.id == client_id)
                     .cloned()
+                    .or_else(|| {
+                        self.state
+                            .fast_lane_holders
+                            .iter()
+                            .find(|h| h.id == client_id)
+                            .cloned()
+                    })
                     .or_else(|| {
                         self.state
                             .active_idle_holder
@@ -966,12 +983,44 @@ impl DaemonActor {
             current
         };
         sample.timestamp_ms = ts_ms;
+
+        if !self.state.active_holders.is_empty() || !self.state.fast_lane_holders.is_empty() {
+            let due = self
+                .last_health_sample_ms
+                .is_none_or(|prev| ts_ms.saturating_sub(prev) >= self.health_sample_interval_ms);
+            if due {
+                self.last_health_sample_ms = Some(ts_ms);
+                let holder_roots: Vec<(u64, u32)> = self
+                    .state
+                    .active_holders
+                    .iter()
+                    .chain(self.state.fast_lane_holders.iter())
+                    .map(|h| (h.id, h.child_pid.unwrap_or(h.pid)))
+                    .collect();
+                for (holder_id, root_pid) in holder_roots {
+                    if let Some(metrics) = self.process_tree_sampler.sample_tree(root_pid, ts_ms) {
+                        self.state = self.state.update_holder_health(
+                            holder_id,
+                            metrics,
+                            &self.config.policy.health,
+                        );
+                    }
+                }
+            }
+        } else {
+            self.last_health_sample_ms = None;
+        }
+
+        let obs = self
+            .state
+            .concurrency_observation(self.config.policy.concurrency.opaque_worker_cpu_max);
         let prev_pressure_state = self.controller.state;
-        self.controller = step(
+        self.controller = step_with_observation(
             &self.controller,
             &sample,
             &self.topology,
             &self.config.policy,
+            obs,
         );
         self.last_sample = sample;
 
@@ -1004,6 +1053,40 @@ impl DaemonActor {
 
         let mut events = self.prune_expired_overrides(ts_ms);
 
+        let pre_demote_budget = compute_budget(
+            &self.topology,
+            &self.controller,
+            &self.config.policy,
+            &self.state.overrides,
+            self.state.active_holders.len(),
+            self.state.queue_head_wait_ms(ts_ms),
+        );
+        let (demoted_state, demoted, demote_events) = self.state.demote_expired_fast_lane(
+            &pre_demote_budget,
+            ts_ms,
+            &self.config.policy.priority,
+            &self.config.policy.health.opaque_worker_tools,
+        );
+        self.state = demoted_state;
+        events.extend(demote_events);
+        for item in demoted {
+            self.emit_domain_event(
+                ts_ms,
+                GateEventPayload::FastLaneDemoted {
+                    slot_id: item.holder.id,
+                    pid: item.holder.pid,
+                    priority_class: item.holder.priority_class,
+                    command: item.holder.command,
+                    key: item.key,
+                    elapsed_ms: item.elapsed_ms,
+                    demote_after_ms: item.demote_after_ms,
+                    active_heavy_slots: self.state.active_holders.len(),
+                    heavy_slot_limit: pre_demote_budget.heavy_slot_limit,
+                    provenance: item.holder.provenance,
+                },
+            );
+        }
+
         let prev_budget = self.budget.clone();
         let new_budget = compute_budget(
             &self.topology,
@@ -1025,32 +1108,6 @@ impl DaemonActor {
         self.budget = new_budget;
         let _ = self.jobserver.resize(self.budget.jobserver_token_target);
         resize_active_slot_fifos(&mut self.slot_fifos, &self.state, &self.budget);
-
-        if !self.state.active_holders.is_empty() {
-            let due = self
-                .last_health_sample_ms
-                .is_none_or(|prev| ts_ms.saturating_sub(prev) >= self.health_sample_interval_ms);
-            if due {
-                self.last_health_sample_ms = Some(ts_ms);
-                let holder_roots: Vec<(u64, u32)> = self
-                    .state
-                    .active_holders
-                    .iter()
-                    .map(|h| (h.id, h.child_pid.unwrap_or(h.pid)))
-                    .collect();
-                for (holder_id, root_pid) in holder_roots {
-                    if let Some(metrics) = self.process_tree_sampler.sample_tree(root_pid, ts_ms) {
-                        self.state = self.state.update_holder_health(
-                            holder_id,
-                            metrics,
-                            &self.config.policy.health,
-                        );
-                    }
-                }
-            }
-        } else {
-            self.last_health_sample_ms = None;
-        }
 
         let telemetry = &self.telemetry;
         if let Ok(recovered) = self
@@ -1081,10 +1138,14 @@ fn resize_active_slot_fifos(
     state: &GateState,
     budget: &ResourceBudget,
 ) {
-    for holder in &state.active_holders {
+    for holder in state
+        .active_holders
+        .iter()
+        .chain(state.fast_lane_holders.iter())
+    {
         if let Some(fifo) = slot_fifos.get_mut(&holder.id) {
             let target = match holder.role {
-                SlotRole::Primary => budget.fifo_tokens,
+                SlotRole::Primary | SlotRole::FastLane => budget.fifo_tokens,
                 SlotRole::Idle => 1,
             };
             let _ = fifo.resize(target);
@@ -1278,6 +1339,10 @@ mod tests {
         policy.sampling.warmup = Duration::ZERO;
         policy.hysteresis.escalate_after = HysteresisDurations::ZERO;
         policy.hysteresis.relax_after = HysteresisDurations::ZERO;
+        policy.concurrency.min_slots = 2;
+        policy.concurrency.max_slots = 2;
+        policy.concurrency.launch_cooldown = Duration::ZERO;
+        policy.concurrency.recovery_dwell = Duration::ZERO;
         policy.health.sample_interval = Duration::from_secs(5);
 
         let paths = GatePaths {
@@ -1419,6 +1484,7 @@ mod tests {
             task_epoch_ms: None,
             ancestor_pids: Vec::new(),
             provenance: JobProvenance::default(),
+            fast_lane_hint: false,
             outbox: ClientOutbox {
                 queued_tx,
                 decision_tx: Some(decision_tx),
@@ -1501,6 +1567,7 @@ mod tests {
             task_epoch_ms: None,
             ancestor_pids: Vec::new(),
             provenance: JobProvenance::default(),
+            fast_lane_hint: false,
             outbox: ClientOutbox {
                 queued_tx,
                 decision_tx: Some(decision_tx),
@@ -1569,6 +1636,7 @@ mod tests {
             task_epoch_ms: None,
             ancestor_pids: Vec::new(),
             provenance: JobProvenance::default(),
+            fast_lane_hint: false,
             outbox: ClientOutbox {
                 queued_tx,
                 decision_tx: Some(decision_tx),
@@ -1717,6 +1785,7 @@ mod tests {
             task_epoch_ms: None,
             ancestor_pids: Vec::new(),
             provenance: JobProvenance::default(),
+            fast_lane_hint: false,
             outbox: ClientOutbox {
                 queued_tx,
                 decision_tx: Some(decision_tx),
@@ -1797,5 +1866,79 @@ mod tests {
         let current_gen = actor.idle_sample_generation();
         actor.update_idle_sample(stale_idle, current_gen);
         assert_eq!(actor.last_idle_sample, stale_idle);
+    }
+
+    #[test]
+    fn tick_wakes_cooldown_blocked_waiter_even_when_telemetry_is_unchanged() {
+        use crate::core::QueueBlockReason;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = FakeClock::new(10_000);
+        let telemetry = CountingTelemetry::new(clock.clone());
+        let sampler = CountingSampler::new();
+        let mut actor = make_test_actor(tmp.path(), clock.clone(), telemetry, sampler);
+        actor.config.policy.concurrency.launch_cooldown = Duration::from_secs(5);
+
+        let (q1_tx, _q1_rx) = mpsc::channel(8);
+        let (d1_tx, mut d1_rx) = oneshot::channel();
+        actor.handle_command(DaemonCommand::Acquire {
+            client_id: 1,
+            pid: 4101,
+            command: "cargo build #1".to_string(),
+            priority_class: PriorityClass::Normal,
+            task_epoch_ms: None,
+            ancestor_pids: Vec::new(),
+            provenance: JobProvenance::default(),
+            fast_lane_hint: false,
+            outbox: ClientOutbox {
+                queued_tx: q1_tx,
+                decision_tx: Some(d1_tx),
+            },
+        });
+        assert!(matches!(
+            d1_rx.try_recv().unwrap(),
+            ServerMessage::Granted { slot_id: 1, .. }
+        ));
+
+        let (q2_tx, mut q2_rx) = mpsc::channel(8);
+        let (d2_tx, mut d2_rx) = oneshot::channel();
+        actor.handle_command(DaemonCommand::Acquire {
+            client_id: 2,
+            pid: 4102,
+            command: "cargo build #2".to_string(),
+            priority_class: PriorityClass::Normal,
+            task_epoch_ms: None,
+            ancestor_pids: Vec::new(),
+            provenance: JobProvenance::default(),
+            fast_lane_hint: false,
+            outbox: ClientOutbox {
+                queued_tx: q2_tx,
+                decision_tx: Some(d2_tx),
+            },
+        });
+        assert!(matches!(
+            q2_rx.try_recv().unwrap(),
+            ServerMessage::Queued {
+                blocked_by: Some(QueueBlockReason::LaunchCooldown),
+                ..
+            }
+        ));
+        assert!(d2_rx.try_recv().is_err());
+
+        // Advance 4s: still blocked by 5s cooldown.
+        for _ in 0..4 {
+            clock.advance(1_000);
+            actor.handle_telemetry_tick();
+            assert!(d2_rx.try_recv().is_err());
+        }
+
+        // Advance 1 more second (total 5s): tick wakes and grants client #2 with unchanged telemetry!
+        clock.advance(1_000);
+        actor.handle_telemetry_tick();
+        assert!(matches!(
+            d2_rx.try_recv().unwrap(),
+            ServerMessage::Granted { slot_id: 2, .. }
+        ));
+        assert_eq!(actor.state.active_holders.len(), 2);
     }
 }

@@ -5,7 +5,9 @@ use crate::support::{
 use floodgate::client::{
     DaemonStatusRead, format_status, send_clear_override, send_override_update,
 };
-use floodgate::core::{MemoryPressure, PolicyConfig, PressureState, QosTier, ThermalState};
+use floodgate::core::{
+    AdmissionHoldReason, MemoryPressure, PolicyConfig, PressureState, QosTier, ThermalState,
+};
 use floodgate::daemon::{DaemonConfig, spawn_daemon};
 use floodgate::protocol::{STATUS_SCHEMA_VERSION, ServerMessage, StatusSnapshot};
 use nix::sys::signal::{Signal, kill};
@@ -168,7 +170,7 @@ fn pressure_and_thermal_gates_hold_new_admissions_without_starving_active() {
 }
 
 #[test]
-fn scripted_counter_series_warn_relaxes_and_admits_queued_client() {
+fn scripted_counter_series_warn_holds_immediately_and_recovers_after_clean_dwell() {
     let tmp = TempDir::new().unwrap();
     let telemetry = FakeTelemetry::nominal();
 
@@ -181,10 +183,10 @@ fn scripted_counter_series_warn_relaxes_and_admits_queued_client() {
     base.swap_total_bytes = 24 * GIB;
     telemetry.set_snapshot(base);
 
-    // Script 8 seconds of 50 MiB/s swap-in so controller enters Pressured (after 5s dwell + 5s warmup).
+    // Script 6 seconds past 5s warmup while WARN stays active -> held immediately at 0 slots.
     let mut script = Vec::new();
     let mut cur = base;
-    for _ in 0..8 {
+    for _ in 0..6 {
         cur.timestamp_ms += 1_000;
         cur.swapins += 50 * PAGES_PER_MIB_16K;
         script.push(cur);
@@ -198,44 +200,42 @@ fn scripted_counter_series_warn_relaxes_and_admits_queued_client() {
         Duration::from_millis(10),
     );
 
-    // Wait until controller reaches Pressured (0 slots).
-    wait_for_status(&handle, &paths, |s| {
-        s.pressure.state == PressureState::Pressured && s.pressure.signals.warmed_up
+    // Wait until warmup finishes while WARN holds admissions at 0 slots.
+    let held = wait_for_status(&handle, &paths, |s| {
+        s.pressure.state == PressureState::Pressured
+            && s.pressure.signals.warmed_up
+            && s.heavy_slots.hold_reason == Some(AdmissionHoldReason::MemoryPressureWarning)
     });
+    assert_eq!(held.heavy_slots.limit, 0);
 
-    // Client connects while WARN + Pressured -> must be queued with slot_limit 0.
+    // Client connects while WARN hold is active -> must be queued with slot_limit 0.
     let mut c1 = TestClient::connect_and_acquire(&paths.socket_path, "waiting-build");
     assert!(matches!(
         c1.next_msg(),
         ServerMessage::Queued { slot_limit: 0, .. }
     ));
 
-    // Now WARN stays ON, swap_used stays 23 GiB, but swap-in subsides to 0 MiB/s.
-    // Step in 5s synthetic increments so EWMA decays below 8 MiB/s (~30s) and then
-    // holds below exit for the full 60s relax window (total 120s in 24 ticks instead of 120).
+    // Pressure clears to Normal with 0 paging: after 5s clean dwell, hold clears and client admits!
+    cur.memory_pressure = MemoryPressure::Normal;
+    cur.raw_pressure_level = 1;
     let mut calm_script = Vec::new();
-    for _ in 0..24 {
-        cur.timestamp_ms += 5_000;
+    for _ in 0..8 {
+        cur.timestamp_ms += 1_000;
         calm_script.push(cur);
     }
     telemetry.push_script(calm_script);
 
-    // Client must be admitted once controller relaxes to Elevated (slot_limit: 1), even though WARN persists!
     let grant = c1.wait_for_grant();
     assert!(matches!(
         grant,
-        ServerMessage::Granted {
-            slot_limit: 1,
-            qos: QosTier::Utility,
-            ..
-        }
+        ServerMessage::Granted { slot_limit: 1, .. }
     ));
 
     let st = wait_for_status(&handle, &paths, |s| {
-        s.pressure.state == PressureState::Elevated
+        s.heavy_slots.hold_reason.is_none() && s.heavy_slots.active == 1
     });
-    assert_eq!(st.telemetry.memory_pressure, MemoryPressure::Warning);
-    assert_eq!(st.pressure.state, PressureState::Elevated);
+    assert_eq!(st.telemetry.memory_pressure, MemoryPressure::Normal);
+    assert_eq!(st.heavy_slots.target_limit, 1);
 
     drop(c1);
     handle.stop().unwrap();
@@ -267,16 +267,25 @@ fn status_json_v2_carries_pressure_state_and_signals() {
     let handle = spawn_daemon(config, telemetry).expect("daemon should start");
     let st = wait_for_status(&handle, &paths, |s| s.schema_version == 2);
     assert_eq!(st.schema_version, 2);
-    assert_eq!(st.pressure.state, PressureState::Elevated);
+    assert_eq!(st.pressure.state, PressureState::Pressured);
+    assert_eq!(
+        st.heavy_slots.hold_reason,
+        Some(AdmissionHoldReason::MemoryPressureWarning)
+    );
+    assert_eq!(st.heavy_slots.target_limit, 2);
     assert_eq!(st.pressure.signals.available_memory_pct, Some(36.0));
     assert!(st.pressure.signals.swap_headroom_gib.is_some());
 
     let text = format_status(&DaemonStatusRead::Online(Box::new(st)), false).unwrap();
-    assert!(text.contains("pressure:    elevated"), "got: {text}");
+    assert!(text.contains("pressure:    pressured"), "got: {text}");
     assert!(text.contains("kernel level 2 [warning]"), "got: {text}");
     assert!(text.contains("avail 36%"), "got: {text}");
     assert!(text.contains("swap-in"), "got: {text}");
     assert!(text.contains("headroom"), "got: {text}");
+    assert!(
+        text.contains("hold: memory pressure warning"),
+        "got: {text}"
+    );
 
     handle.stop().unwrap();
 }
@@ -595,9 +604,105 @@ fn provenance_and_live_holder_health_reported_in_status_json() {
     assert!(busy_holder.health.rss_bytes.unwrap() > 0);
     assert_eq!(busy_holder.health.cpu_idle_since_ms, None);
 
+    for child_pid in [sleep_holder.child_pid, busy_holder.child_pid]
+        .into_iter()
+        .flatten()
+    {
+        let _ = kill(Pid::from_raw(child_pid as i32), Signal::SIGKILL);
+    }
     let _ = sleeper.kill();
     let _ = sleeper.wait();
     let _ = busy.kill();
     let _ = busy.wait();
+    handle.stop().unwrap();
+}
+
+#[test]
+fn fast_lane_bypasses_saturated_heavy_slots_and_reports_per_key_eta() {
+    let tmp = TempDir::new().unwrap();
+    let telemetry = FakeTelemetry::nominal();
+    let mut policy = fast_test_policy(1);
+    policy.concurrency.fast_lane_max_slots = 2;
+    policy.concurrency.eta_default_duration = Duration::from_secs(42);
+    let (paths, handle) =
+        start_test_daemon_with_policy(&tmp, telemetry, policy, Duration::from_millis(50));
+
+    let cargo_build = floodgate::core::JobProvenance {
+        tool: Some("cargo".to_string()),
+        subcommand: Some("build".to_string()),
+        ..floodgate::core::JobProvenance::default()
+    };
+    let cargo_check = floodgate::core::JobProvenance {
+        tool: Some("cargo".to_string()),
+        subcommand: Some("check".to_string()),
+        ..floodgate::core::JobProvenance::default()
+    };
+
+    // Saturate the single heavy slot.
+    let mut heavy = TestClient::connect_and_acquire_full(
+        &paths.socket_path,
+        "cargo build",
+        floodgate::core::PriorityClass::Normal,
+        None,
+        cargo_build.clone(),
+        false,
+    );
+    assert!(matches!(
+        heavy.next_msg(),
+        ServerMessage::Granted {
+            role: floodgate::core::SlotRole::Primary,
+            ..
+        }
+    ));
+
+    // A second heavy job queues and receives the configured default ETA for unseen keys.
+    let mut heavy_waiter = TestClient::connect_and_acquire_full(
+        &paths.socket_path,
+        "cargo build",
+        floodgate::core::PriorityClass::Normal,
+        None,
+        cargo_build,
+        false,
+    );
+    match heavy_waiter.next_msg() {
+        ServerMessage::Queued {
+            position: 1,
+            estimated_wait_ms: Some(eta),
+            ..
+        } => {
+            assert!(eta > 0 && eta <= 42_000, "unexpected ETA: {eta}ms");
+        }
+        other => panic!("expected Queued with ETA, got {other:?}"),
+    }
+
+    // A hinted fast-lane job bypasses the saturated heavy queue immediately!
+    let mut fast = TestClient::connect_and_acquire_full(
+        &paths.socket_path,
+        "cargo check",
+        floodgate::core::PriorityClass::Normal,
+        None,
+        cargo_check,
+        true,
+    );
+    assert!(matches!(
+        fast.next_msg(),
+        ServerMessage::Granted {
+            role: floodgate::core::SlotRole::FastLane,
+            active_slots: 1,
+            slot_limit: 2,
+            ..
+        }
+    ));
+
+    let snap = wait_for_status(&handle, &paths, |s| {
+        s.heavy_slots.active == 1 && s.heavy_slots.queued == 1 && s.fast_lane.active == 1
+    });
+    assert_eq!(snap.fast_lane.limit, 2);
+    assert_eq!(snap.fast_lane.holders.len(), 1);
+    assert_eq!(snap.fast_lane.holders[0].command, "cargo check");
+
+    drop(fast);
+    drop(heavy_waiter);
+    drop(heavy);
     handle.stop().unwrap();
 }

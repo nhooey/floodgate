@@ -104,6 +104,20 @@ pub fn format_domain_event(event: &GateDomainEvent) -> String {
             in_use,
             target,
         } => format!("recovered={recovered_tokens} in_use={in_use} target={target}"),
+        GateEventPayload::FastLaneDemoted {
+            slot_id,
+            pid,
+            key,
+            elapsed_ms,
+            demote_after_ms,
+            active_heavy_slots,
+            heavy_slot_limit,
+            command,
+            ..
+        } => format!(
+            "slot={slot_id} pid={pid} key={key} elapsed={elapsed_ms}ms (>{demote_after_ms}ms) heavy={active_heavy_slots}/{heavy_slot_limit}: {}",
+            truncate_command(command, 64)
+        ),
         GateEventPayload::SupervisorChanged {
             action,
             actor,
@@ -185,8 +199,48 @@ pub fn format_status(read: &DaemonStatusRead, json: bool) -> io::Result<String> 
                 .estimated_slot_duration_ms
                 .map(|ms| format!(", median ~{}", format_duration_short(ms / 1000)))
                 .unwrap_or_default();
+            let target_str = if s.heavy_slots.target_limit > 0
+                && s.heavy_slots.target_limit != s.heavy_slots.limit
+            {
+                format!(" (target {})", s.heavy_slots.target_limit)
+            } else {
+                String::new()
+            };
+            let cooldown_str = if s.heavy_slots.cooldown_remaining_ms > 0 {
+                let secs = (s.heavy_slots.cooldown_remaining_ms as f64 / 1000.0).ceil() as u64;
+                format!(", cooldown {secs}s")
+            } else {
+                String::new()
+            };
+            let hold_str = s
+                .heavy_slots
+                .hold_reason
+                .map(|r| format!(", hold: {r}"))
+                .unwrap_or_default();
+            let fast_lane_str = if s.fast_lane.limit > 0
+                || s.fast_lane.active > 0
+                || !s.fast_lane.denylisted_keys.is_empty()
+            {
+                let paused = s
+                    .fast_lane
+                    .paused_reason
+                    .as_deref()
+                    .map(|r| format!(" (paused: {r})"))
+                    .unwrap_or_default();
+                let denied = if s.fast_lane.denylisted_keys.is_empty() {
+                    String::new()
+                } else {
+                    format!(", denylist=[{}]", s.fast_lane.denylisted_keys.join(", "))
+                };
+                format!(
+                    "\n  fast lane:   {}/{} active{paused}{denied}",
+                    s.fast_lane.active, s.fast_lane.limit
+                )
+            } else {
+                String::new()
+            };
             let mut out = format!(
-                "floodgate: online (pid {})\n  pressure:    {} (for {age_str}, kernel level {} [{}], avail {avail_str})\n  paging:      swap-in {:.1} MiB/s, swap-out {:.1} MiB/s, headroom {headroom_str}\n  heavy slots: {}/{} active, {} queued{queue_summary}{median_str}\n  idle:        {human_idle_str}, power {}, lease {idle_lease_str}\n  jobserver:   {}/{} in use (target {})\n  memory:      compressor {:.2} GiB, swap {:.2} GiB\n  thermal:     {} (qos {}, cpu {cpu_str}, load1m {:.2})",
+                "floodgate: online (pid {})\n  pressure:    {} (for {age_str}, kernel level {} [{}], avail {avail_str})\n  paging:      swap-in {:.1} MiB/s, swap-out {:.1} MiB/s, headroom {headroom_str}\n  heavy slots: {}/{}{target_str} active, {} queued{queue_summary}{median_str}{cooldown_str}{hold_str}{fast_lane_str}\n  idle:        {human_idle_str}, power {}, lease {idle_lease_str}\n  jobserver:   {}/{} in use (target {})\n  memory:      compressor {:.2} GiB, swap {:.2} GiB\n  thermal:     {} (qos {}, cpu {cpu_str}, load1m {:.2})",
                 s.daemon_pid,
                 s.pressure.state,
                 s.telemetry.raw_pressure_level,
@@ -480,6 +534,9 @@ mod tests {
             heavy_slots: HeavySlotsStatus {
                 active: 1,
                 limit: 2,
+                target_limit: 2,
+                cooldown_remaining_ms: 0,
+                hold_reason: None,
                 queued: 2,
                 cap_override: None,
                 estimated_slot_duration_ms: Some(45_000),
@@ -516,7 +573,9 @@ mod tests {
                         ..QueuedRequest::default()
                     },
                 ],
+                active_by_repo: std::collections::BTreeMap::new(),
             },
+            fast_lane: crate::protocol::FastLaneStatus::default(),
             jobserver: JobserverStatus {
                 in_use: 2,
                 available: 8,
