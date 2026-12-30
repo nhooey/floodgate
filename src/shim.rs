@@ -2,9 +2,14 @@ use crate::client::{
     DaemonStatusRead, ENV_ACTIVE, ENV_CLASS, ENV_TASK_EPOCH, RunOptions, ShimOverrides,
     exit_code_from_i32, read_status, run_gated_command,
 };
-use crate::config::{APP_NAME, Config, ShimClassRule, ShimToolConfig, SubcommandPattern};
-use crate::core::PriorityClass;
-use crate::epoch::{collect_ancestors, matches_stop_list};
+use crate::config::{APP_NAME, Config};
+use crate::core::{
+    DEFAULT_NIX_STORE_PREFIX, PathProbe, PriorityClass, ShimClassification, ShimClassifyContext,
+    ShimDecision, ShimDryRunReport, ShimToolConfig, classify_shim_invocation,
+    format_dry_run_report, parse_env_priority_class_opt, parse_tool_args,
+};
+pub use crate::core::{extract_tool_and_subcommand, parse_env_priority_class};
+use crate::epoch::collect_ancestors;
 use crate::paths::GatePaths;
 use std::collections::BTreeMap;
 use std::env;
@@ -34,9 +39,9 @@ pub struct ShimInvocationOptions<'a> {
 
 /// Detect whether the process was invoked via a multi-call symlink (`basename(argv[0]) != "floodgate"`).
 ///
-/// Returns `Some((tool_name, args))` when invoked under another name, or `None` for normal
-/// `floodgate` CLI invocations.
-pub fn detect_multicall_invocation<I, S>(args: I) -> Option<(String, Vec<String>)>
+/// Returns `Some((tool_name, args))` preserving raw `OsString` arguments when invoked under
+/// another name, or `None` for normal `floodgate` CLI invocations.
+pub fn detect_multicall_invocation<I, S>(args: I) -> Option<(String, Vec<OsString>)>
 where
     I: IntoIterator<Item = S>,
     S: Into<OsString>,
@@ -47,608 +52,23 @@ where
     if basename.is_empty() || basename == APP_NAME {
         return None;
     }
-    let rest = iter
-        .map(|arg| arg.into().to_string_lossy().into_owned())
-        .collect();
+    let rest = iter.map(Into::into).collect();
     Some((basename.to_string(), rest))
 }
 
-const CARGO_VALUE_FLAGS: &[(&str, usize)] = &[
-    ("-C", 1),
-    ("--manifest-path", 1),
-    ("--target-dir", 1),
-    ("--target", 1),
-    ("-p", 1),
-    ("--package", 1),
-    ("--config", 1),
-    ("--color", 1),
-    ("-Z", 1),
-];
-
-/// Two-word subcommand leaders whose second positional token identifies the concrete action
-/// (for example `nix flake check` or `cargo nextest run`).
-const COMPOUND_SUBCOMMAND_LEADERS: &[(&str, &[&str])] = &[
-    ("nix", &["flake", "store", "profile", "registry", "nar"]),
-    ("cargo", &["nextest", "llvm-cov", "hack", "deny"]),
-    ("git", &["worktree", "submodule", "stash", "remote"]),
-];
-
-/// Extract normalized `(tool, subcommand)` provenance fields from a command vector and optional
-/// `argv[0]` shim name.
-pub fn extract_tool_and_subcommand(
-    command: &[String],
-    arg0: Option<&str>,
-) -> (Option<String>, Option<String>) {
-    let raw_tool = arg0
-        .filter(|s| !s.is_empty())
-        .or_else(|| command.first().map(String::as_str));
-    let Some(raw_tool) = raw_tool else {
-        return (None, None);
+/// Single-step filesystem probe injected into `crate::core::shim_classify::resolve_bounded_path`.
+pub fn probe_fs_path(path: &Path) -> PathProbe {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return PathProbe::Missing;
     };
-    let tool = Path::new(raw_tool)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(raw_tool)
-        .trim()
-        .to_string();
-    if tool.is_empty() {
-        return (None, None);
-    }
-
-    let args = command.get(1..).unwrap_or(&[]);
-    let value_flags: &[(&str, usize)] = match tool.as_str() {
-        "nix" => NIX_VALUE_FLAGS,
-        "nix-build" | "nix-shell" | "nix-instantiate" | "nix-env" => NIX_LEGACY_VALUE_FLAGS,
-        "cargo" => CARGO_VALUE_FLAGS,
-        _ => &[],
-    };
-
-    let mut positionals: Vec<&str> = Vec::new();
-    let mut i = 0;
-    while i < args.len() && positionals.len() < 2 {
-        let token = args[i].as_str();
-        if token == "--" {
-            break;
+    if meta.file_type().is_symlink() {
+        match fs::read_link(path) {
+            Ok(target) => PathProbe::Symlink(target),
+            Err(_) => PathProbe::Missing,
         }
-        if positionals.is_empty() && token.starts_with('+') {
-            i += 1;
-            continue;
-        }
-        if let Some((_, arity)) = value_flags.iter().find(|(flag, _)| *flag == token) {
-            i += 1 + *arity;
-            continue;
-        }
-        if token.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        positionals.push(token);
-        i += 1;
-    }
-
-    let subcommand = match positionals.as_slice() {
-        [] => None,
-        [first] => Some((*first).to_string()),
-        [first, second, ..] => {
-            let is_compound = COMPOUND_SUBCOMMAND_LEADERS
-                .iter()
-                .any(|(t, leaders)| *t == tool && leaders.contains(first));
-            if is_compound {
-                Some(format!("{first} {second}"))
-            } else {
-                Some((*first).to_string())
-            }
-        }
-    };
-
-    (Some(tool), subcommand)
-}
-
-/// Data-driven built-in lightweight passthrough definition for a well-known tool.
-struct BuiltinToolPassthrough {
-    tool: &'static str,
-    value_flags: &'static [(&'static str, usize)],
-    subcommands: &'static [&'static [&'static str]],
-    flags: &'static [&'static str],
-}
-
-const NIX_VALUE_FLAGS: &[(&str, usize)] = &[
-    ("--option", 2),
-    ("--extra-experimental-features", 1),
-    ("--experimental-features", 1),
-    ("--override-input", 2),
-    ("--inputs-from", 1),
-    ("--arg", 2),
-    ("--argstr", 2),
-    ("--out-link", 1),
-    ("-o", 1),
-    ("-I", 1),
-    ("--profile", 1),
-    ("--file", 1),
-    ("-f", 1),
-];
-
-const NIX_LEGACY_VALUE_FLAGS: &[(&str, usize)] = &[
-    ("--option", 2),
-    ("--out-link", 1),
-    ("-o", 1),
-    ("-I", 1),
-    ("--arg", 2),
-    ("--argstr", 2),
-    ("-A", 1),
-    ("--attr", 1),
-];
-
-const BUILTIN_TOOL_PASSTHROUGHS: &[BuiltinToolPassthrough] = &[
-    BuiltinToolPassthrough {
-        tool: "nix",
-        value_flags: NIX_VALUE_FLAGS,
-        subcommands: &[
-            &["eval"],
-            &["fmt"],
-            &["flake", "metadata"],
-            &["flake", "show"],
-            &["flake", "info"],
-            &["path-info"],
-            &["search"],
-            &["derivation", "show"],
-            &["develop", "--command"],
-            &["develop", "-c"],
-            &["shell", "--command"],
-            &["shell", "-c"],
-            &["run"],
-            &["help"],
-        ],
-        flags: &["--dry-run", "--version", "--help"],
-    },
-    BuiltinToolPassthrough {
-        tool: "nix-build",
-        value_flags: NIX_LEGACY_VALUE_FLAGS,
-        subcommands: &[],
-        flags: &["--dry-run", "--version", "--help"],
-    },
-    BuiltinToolPassthrough {
-        tool: "nix-shell",
-        value_flags: NIX_LEGACY_VALUE_FLAGS,
-        subcommands: &[],
-        flags: &["--dry-run", "--version", "--help"],
-    },
-    BuiltinToolPassthrough {
-        tool: "cargo",
-        value_flags: &[("-C", 1)],
-        subcommands: &[],
-        flags: &["--version", "-V", "--help", "-h"],
-    },
-];
-
-const BUILTIN_BULK_ANCESTORS: &[&str] = &["direnv", "nix-direnv"];
-const BUILTIN_BULK_ENV_VARS: &[&str] = &["DIRENV_IN_ENVRC"];
-const BUILTIN_BULK_ARG_SUBSTRINGS: &[&str] = &["/.direnv/", ".direnv/"];
-
-fn builtin_passthrough_for(tool: &str) -> Option<&'static BuiltinToolPassthrough> {
-    BUILTIN_TOOL_PASSTHROUGHS
-        .iter()
-        .find(|entry| entry.tool == tool)
-}
-
-fn effective_value_flags(tool: &str, rule: &ShimToolConfig) -> BTreeMap<String, usize> {
-    let mut flags = BTreeMap::new();
-    if rule.builtin_passthrough {
-        if let Some(builtin) = builtin_passthrough_for(tool) {
-            for &(flag, arity) in builtin.value_flags {
-                flags.insert(flag.to_string(), arity);
-            }
-        }
-    }
-    for (flag, &arity) in &rule.value_flags {
-        flags.insert(flag.clone(), arity);
-    }
-    flags
-}
-
-/// Evaluate whether `args` (excluding `argv[0]`) match a configured shim rule's subcommands
-/// or `match_all` setting.
-///
-/// Supports:
-/// - `match_all: true` to gate every invocation of a tool.
-/// - Leading value flags (`value_flags: { "--option": 2, "-C": 1 }`) and `--flag=value` forms.
-/// - Leading `+...` tokens (such as toolchain selectors like `+nightly`) when `skip_plus_prefix` is true.
-/// - Unknown leading boolean flags starting with `-`.
-/// - Single-word, flag-style (e.g. `"--build"`), and multi-word (e.g. `["flake", "check"]`,
-///   `["develop", "--command"]`) patterns.
-pub fn matches_subcommands(args: &[String], rule: &ShimToolConfig) -> bool {
-    if rule.match_all {
-        return true;
-    }
-    matches_patterns(
-        args,
-        &rule.subcommands,
-        rule.skip_plus_prefix,
-        &rule.value_flags,
-    )
-}
-
-/// Return `true` when `args` match any configured or built-in lightweight passthrough rule
-/// for `tool`, meaning the shim should bypass the daemon and `execvp` immediately.
-pub fn matches_passthrough(tool: &str, args: &[String], rule: &ShimToolConfig) -> bool {
-    let value_flags = effective_value_flags(tool, rule);
-
-    if matches_flags_before_ddash(args, &rule.passthrough_flags, &value_flags) {
-        return true;
-    }
-    if matches_patterns(
-        args,
-        &rule.passthrough_subcommands,
-        rule.skip_plus_prefix,
-        &value_flags,
-    ) {
-        return true;
-    }
-
-    if rule.builtin_passthrough {
-        if let Some(builtin) = builtin_passthrough_for(tool) {
-            if matches_str_flags_before_ddash(args, builtin.flags, &value_flags) {
-                return true;
-            }
-            if matches_static_patterns(
-                args,
-                builtin.subcommands,
-                rule.skip_plus_prefix,
-                &value_flags,
-            ) {
-                return true;
-            }
-        }
-    }
-
-    false
-}
-
-/// Complete shim gating predicate: returns `true` only when the invocation matches the rule's
-/// gating patterns (or `match_all`) AND does not match any passthrough exemption.
-pub fn should_gate_invocation(tool: &str, args: &[String], rule: &ShimToolConfig) -> bool {
-    if matches_passthrough(tool, args, rule) {
-        return false;
-    }
-    if rule.match_all {
-        return true;
-    }
-    let value_flags = effective_value_flags(tool, rule);
-    matches_patterns(args, &rule.subcommands, rule.skip_plus_prefix, &value_flags)
-}
-
-fn matches_patterns(
-    args: &[String],
-    patterns: &[SubcommandPattern],
-    skip_plus_prefix: bool,
-    value_flags: &BTreeMap<String, usize>,
-) -> bool {
-    if patterns.is_empty() {
-        return false;
-    }
-    scan_leading_tokens(args, skip_plus_prefix, value_flags, |i| {
-        patterns
-            .iter()
-            .any(|pat| pattern_matches_at(args, i, &pat.tokens(), skip_plus_prefix, value_flags))
-    })
-}
-
-fn matches_static_patterns(
-    args: &[String],
-    patterns: &[&[&str]],
-    skip_plus_prefix: bool,
-    value_flags: &BTreeMap<String, usize>,
-) -> bool {
-    if patterns.is_empty() {
-        return false;
-    }
-    scan_leading_tokens(args, skip_plus_prefix, value_flags, |i| {
-        patterns
-            .iter()
-            .any(|pat| pattern_matches_at(args, i, pat, skip_plus_prefix, value_flags))
-    })
-}
-
-fn scan_leading_tokens(
-    args: &[String],
-    skip_plus_prefix: bool,
-    value_flags: &BTreeMap<String, usize>,
-    mut check: impl FnMut(usize) -> bool,
-) -> bool {
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-
-        if check(i) {
-            return true;
-        }
-
-        if arg == "--" {
-            return false;
-        }
-
-        if skip_plus_prefix && is_plus_prefix_arg(arg) {
-            i += 1;
-            continue;
-        }
-
-        if let Some(skip) = leading_flag_skip(arg, value_flags) {
-            i = i.saturating_add(skip);
-            continue;
-        }
-
-        // First non-flag positional token did not match any configured subcommand.
-        return false;
-    }
-
-    false
-}
-
-fn flag_token_matches(arg: &str, flag: &str) -> bool {
-    arg == flag
-        || (flag.starts_with("--")
-            && arg
-                .strip_prefix(flag)
-                .is_some_and(|rest| rest.starts_with('=')))
-}
-
-fn matches_flags_before_ddash(
-    args: &[String],
-    flags: &[String],
-    value_flags: &BTreeMap<String, usize>,
-) -> bool {
-    if flags.is_empty() {
-        return false;
-    }
-    scan_flags_before_ddash(args, value_flags, |arg| {
-        flags.iter().any(|f| flag_token_matches(arg, f))
-    })
-}
-
-fn matches_str_flags_before_ddash(
-    args: &[String],
-    flags: &[&str],
-    value_flags: &BTreeMap<String, usize>,
-) -> bool {
-    if flags.is_empty() {
-        return false;
-    }
-    scan_flags_before_ddash(args, value_flags, |arg| {
-        flags.iter().any(|f| flag_token_matches(arg, f))
-    })
-}
-
-fn scan_flags_before_ddash(
-    args: &[String],
-    value_flags: &BTreeMap<String, usize>,
-    mut check: impl FnMut(&str) -> bool,
-) -> bool {
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        if arg == "--" {
-            return false;
-        }
-        if check(arg) {
-            return true;
-        }
-        if let Some(skip) = leading_flag_skip(arg, value_flags) {
-            i = i.saturating_add(skip);
-        } else {
-            i += 1;
-        }
-    }
-    false
-}
-
-fn pattern_matches_at(
-    args: &[String],
-    start: usize,
-    pattern: &[&str],
-    skip_plus_prefix: bool,
-    value_flags: &BTreeMap<String, usize>,
-) -> bool {
-    let Some((&first, rest)) = pattern.split_first() else {
-        return false;
-    };
-    if !flag_or_exact_match(args.get(start).map(String::as_str), first) {
-        return false;
-    }
-
-    let mut i = start + 1;
-    for &expected in rest {
-        let expected_is_flag = expected.starts_with('-') && expected != "-";
-        let mut matched = false;
-        while i < args.len() {
-            let arg = &args[i];
-            if arg == "--" {
-                return false;
-            }
-            if flag_or_exact_match(Some(arg.as_str()), expected) {
-                i += 1;
-                matched = true;
-                break;
-            }
-            if skip_plus_prefix && is_plus_prefix_arg(arg) {
-                i += 1;
-                continue;
-            }
-            if let Some(skip) = leading_flag_skip(arg, value_flags) {
-                i = i.saturating_add(skip);
-                continue;
-            }
-            // When looking for a trailing flag token after a matched subcommand
-            // (e.g. `nix develop .#analysis --command ...`), skip intervening positional args.
-            if expected_is_flag {
-                i += 1;
-                continue;
-            }
-            return false;
-        }
-        if !matched {
-            return false;
-        }
-    }
-
-    true
-}
-
-fn flag_or_exact_match(arg: Option<&str>, expected: &str) -> bool {
-    let Some(actual) = arg else {
-        return false;
-    };
-    if expected.starts_with('-') && expected != "-" {
-        flag_token_matches(actual, expected)
     } else {
-        actual == expected
+        PathProbe::Realized
     }
-}
-
-/// Pure invocation context for shim priority-class resolution.
-pub struct ShimInvocationContext<'a> {
-    pub tool: &'a str,
-    pub args: &'a [String],
-    pub env_class: Option<&'a str>,
-    pub env_present: &'a dyn Fn(&str) -> bool,
-    pub ancestors: &'a [String],
-    pub is_interactive_tty: bool,
-}
-
-fn args_before_ddash(args: &[String]) -> &[String] {
-    match args.iter().position(|a| a == "--") {
-        Some(idx) => &args[..idx],
-        None => args,
-    }
-}
-
-fn matches_class_rule(
-    ctx: &ShimInvocationContext<'_>,
-    class_rule: &ShimClassRule,
-    skip_plus_prefix: bool,
-    value_flags: &BTreeMap<String, usize>,
-) -> bool {
-    if !class_rule.subcommands.is_empty()
-        && !matches_patterns(
-            ctx.args,
-            &class_rule.subcommands,
-            skip_plus_prefix,
-            value_flags,
-        )
-    {
-        return false;
-    }
-    if !class_rule.args_contain.is_empty() {
-        let visible_args = args_before_ddash(ctx.args);
-        let matched = visible_args.iter().any(|arg| {
-            class_rule
-                .args_contain
-                .iter()
-                .any(|needle| arg.contains(needle.as_str()))
-        });
-        if !matched {
-            return false;
-        }
-    }
-    if !class_rule.ancestors.is_empty()
-        && !ctx
-            .ancestors
-            .iter()
-            .any(|comm| matches_stop_list(comm, &class_rule.ancestors))
-    {
-        return false;
-    }
-    if !class_rule.env_present.is_empty()
-        && !class_rule
-            .env_present
-            .iter()
-            .any(|var| (ctx.env_present)(var))
-    {
-        return false;
-    }
-    if let Some(expected_tty) = class_rule.tty {
-        if ctx.is_interactive_tty != expected_tty {
-            return false;
-        }
-    }
-    true
-}
-
-fn is_builtin_bulk_invocation(ctx: &ShimInvocationContext<'_>) -> bool {
-    let visible_args = args_before_ddash(ctx.args);
-    if visible_args.iter().any(|arg| {
-        arg == ".direnv"
-            || BUILTIN_BULK_ARG_SUBSTRINGS
-                .iter()
-                .any(|needle| arg.contains(needle))
-    }) {
-        return true;
-    }
-    if BUILTIN_BULK_ENV_VARS
-        .iter()
-        .any(|var| (ctx.env_present)(var))
-    {
-        return true;
-    }
-    let bulk_ancestors: Vec<String> = BUILTIN_BULK_ANCESTORS
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    ctx.ancestors
-        .iter()
-        .any(|comm| matches_stop_list(comm, &bulk_ancestors))
-}
-
-/// Resolve the effective [`PriorityClass`] for a shimmed invocation.
-///
-/// Precedence:
-/// 1. Explicit `FLOODGATE_CLASS` environment variable.
-/// 2. First matching user-configured rule in `rule.class_rules`.
-/// 3. Built-in bulk/interactive rules (when `rule.builtin_class_rules` is true):
-///    - Demote `.direnv` / `direnv` / `nix-direnv` automation to `PriorityClass::Batch`.
-///    - Promote interactive TTY invocations to `PriorityClass::Interactive` when `rule.class` is `Normal`.
-/// 4. Fallback to `rule.class`.
-pub fn resolve_shim_priority_class(
-    ctx: &ShimInvocationContext<'_>,
-    rule: &ShimToolConfig,
-) -> PriorityClass {
-    if let Some(explicit) = parse_env_priority_class_opt(ctx.env_class) {
-        return explicit;
-    }
-
-    let value_flags = effective_value_flags(ctx.tool, rule);
-    for class_rule in &rule.class_rules {
-        if matches_class_rule(ctx, class_rule, rule.skip_plus_prefix, &value_flags) {
-            return class_rule.class;
-        }
-    }
-
-    if rule.builtin_class_rules {
-        if is_builtin_bulk_invocation(ctx) {
-            return PriorityClass::Batch;
-        }
-        if rule.class == PriorityClass::Normal && ctx.is_interactive_tty {
-            return PriorityClass::Interactive;
-        }
-    }
-
-    rule.class
-}
-
-fn is_plus_prefix_arg(arg: &str) -> bool {
-    arg.starts_with('+') && arg.len() > 1
-}
-
-fn leading_flag_skip(arg: &str, value_flags: &BTreeMap<String, usize>) -> Option<usize> {
-    if !arg.starts_with('-') || arg == "-" {
-        return None;
-    }
-    if arg.contains('=') {
-        return Some(1);
-    }
-    if let Some(&arity) = value_flags.get(arg) {
-        return Some(1 + arity);
-    }
-    Some(1)
 }
 
 /// Replace `${SLOTS}` placeholders in a template string with `slots`.
@@ -680,21 +100,6 @@ pub fn merge_jobserver_flag(existing: Option<&str>, fifo_path: &Path) -> String 
         Some(current) => format!("{current} {flag}"),
         None => flag,
     }
-}
-
-fn parse_env_priority_class_opt(raw: Option<&str>) -> Option<PriorityClass> {
-    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("interactive") => Some(PriorityClass::Interactive),
-        Some("normal") | Some("heavy") => Some(PriorityClass::Normal),
-        Some("batch") | Some("bulk") | Some("low") => Some(PriorityClass::Batch),
-        Some("idle") => Some(PriorityClass::Idle),
-        _ => None,
-    }
-}
-
-/// Parse an optional `FLOODGATE_CLASS` environment value, falling back to `default_class`.
-pub fn parse_env_priority_class(raw: Option<&str>, default_class: PriorityClass) -> PriorityClass {
-    parse_env_priority_class_opt(raw).unwrap_or(default_class)
 }
 
 /// Scan `path_env` for an executable named `tool`, skipping `shim_dir` and any entry whose
@@ -771,8 +176,106 @@ pub fn compute_effective_slots(paths: &GatePaths, config: &Config) -> usize {
         .max(1)
 }
 
+fn classify_with_live_env(
+    tool: &str,
+    args: &[OsString],
+    rule: &ShimToolConfig,
+) -> ShimClassification {
+    let env_class = env::var(ENV_CLASS).ok();
+    let needs_ancestors = parse_env_priority_class_opt(env_class.as_deref()).is_none()
+        && (rule.builtin_class_rules || rule.class_rules.iter().any(|r| !r.ancestors.is_empty()));
+    let ancestors: Vec<String> = if needs_ancestors {
+        collect_ancestors(std::process::id())
+            .into_iter()
+            .map(|a| a.comm)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let env_present = |var: &str| env::var_os(var).is_some_and(|v| !v.is_empty());
+    let is_interactive_tty = io::stdin().is_terminal() && io::stderr().is_terminal();
+    let cwd = env::current_dir().ok();
+    let ctx = ShimClassifyContext {
+        env_class: env_class.as_deref(),
+        env_present: &env_present,
+        ancestors: &ancestors,
+        is_interactive_tty,
+        cwd: cwd.as_deref(),
+        probe_path: &probe_fs_path,
+        nix_store_prefix: Path::new(DEFAULT_NIX_STORE_PREFIX),
+    };
+    classify_shim_invocation(tool, args, rule, &ctx)
+}
+
+/// Evaluate the exact shim classifier against active config and environment and print the
+/// diagnostic report without executing the wrapped tool or contacting the daemon.
+pub fn run_shim_dry_run(
+    tool: &str,
+    args: &[OsString],
+    config_path: Option<&Path>,
+    json: bool,
+) -> ExitCode {
+    let report = if is_truthy_env(ENV_DISABLE) {
+        let parsed = parse_tool_args(tool, args, &BTreeMap::new(), true);
+        let priority = parse_env_priority_class_opt(env::var(ENV_CLASS).ok().as_deref())
+            .unwrap_or(PriorityClass::Normal);
+        ShimDryRunReport {
+            decision: ShimDecision::Passthrough.as_str().to_string(),
+            tool: parsed.tool.clone(),
+            subcommand: parsed.normalized_subcommand(),
+            priority,
+            reason: format!("env-bypass:{ENV_DISABLE}"),
+        }
+    } else if is_truthy_env(ENV_ACTIVE) {
+        let parsed = parse_tool_args(tool, args, &BTreeMap::new(), true);
+        let priority = parse_env_priority_class_opt(env::var(ENV_CLASS).ok().as_deref())
+            .unwrap_or(PriorityClass::Normal);
+        ShimDryRunReport {
+            decision: ShimDecision::Passthrough.as_str().to_string(),
+            tool: parsed.tool.clone(),
+            subcommand: parsed.normalized_subcommand(),
+            priority,
+            reason: format!("env-bypass:{ENV_ACTIVE}"),
+        }
+    } else {
+        let config = match Config::load(config_path) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                eprintln!("floodgate shim config error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match config.shims.get(tool) {
+            Some(rule) => classify_with_live_env(tool, args, rule).to_dry_run_report(),
+            None => {
+                let parsed = parse_tool_args(tool, args, &BTreeMap::new(), true);
+                let priority = parse_env_priority_class_opt(env::var(ENV_CLASS).ok().as_deref())
+                    .unwrap_or(PriorityClass::Normal);
+                ShimDryRunReport {
+                    decision: ShimDecision::Passthrough.as_str().to_string(),
+                    tool: parsed.tool.clone(),
+                    subcommand: parsed.normalized_subcommand(),
+                    priority,
+                    reason: "unconfigured-tool".to_string(),
+                }
+            }
+        }
+    };
+
+    match format_dry_run_report(&report, json) {
+        Ok(text) => {
+            println!("{text}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("floodgate shim dry-run format error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Execute `floodgate` in multi-call shim mode for `tool` and `args`.
-pub fn run_shim(tool: &str, args: &[String], opts: ShimInvocationOptions<'_>) -> ExitCode {
+pub fn run_shim(tool: &str, args: &[OsString], opts: ShimInvocationOptions<'_>) -> ExitCode {
     let env_shim_dir = env::var_os(ENV_SHIM_DIR)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
@@ -789,9 +292,17 @@ pub fn run_shim(tool: &str, args: &[String], opts: ShimInvocationOptions<'_>) ->
         return resolve_and_exec_passthrough(tool, args, effective_shim_dir.as_deref());
     };
 
-    if !should_gate_invocation(tool, args, rule) {
-        return resolve_and_exec_passthrough(tool, args, effective_shim_dir.as_deref());
-    }
+    let classification = classify_with_live_env(tool, args, rule);
+    let class = match classification.decision {
+        ShimDecision::Passthrough => {
+            return resolve_and_exec_passthrough(tool, args, effective_shim_dir.as_deref());
+        }
+        // Fast-lane daemon slot accounting and 10s demotion are wired in Domain 03;
+        // gate with the resolved priority class and shim overrides until then so
+        // jobserver/env rules apply safely without risking overcommit.
+        ShimDecision::FastLane => classification.priority,
+        ShimDecision::Gate(spec) => spec.priority,
+    };
 
     let real_bin = match resolve_real_binary_from_env(tool, effective_shim_dir.as_deref()) {
         Ok(path) => path,
@@ -808,28 +319,6 @@ pub fn run_shim(tool: &str, args: &[String], opts: ShimInvocationOptions<'_>) ->
         opts.jobserver_fifo,
     );
 
-    let env_class = env::var(ENV_CLASS).ok();
-    let needs_ancestors = parse_env_priority_class_opt(env_class.as_deref()).is_none()
-        && (rule.builtin_class_rules || rule.class_rules.iter().any(|r| !r.ancestors.is_empty()));
-    let ancestors: Vec<String> = if needs_ancestors {
-        collect_ancestors(std::process::id())
-            .into_iter()
-            .map(|a| a.comm)
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let env_present = |var: &str| env::var_os(var).is_some_and(|v| !v.is_empty());
-    let is_interactive_tty = io::stdin().is_terminal() && io::stderr().is_terminal();
-    let ctx = ShimInvocationContext {
-        tool,
-        args,
-        env_class: env_class.as_deref(),
-        env_present: &env_present,
-        ancestors: &ancestors,
-        is_interactive_tty,
-    };
-    let class = resolve_shim_priority_class(&ctx, rule);
     let task_epoch_ms = env::var(ENV_TASK_EPOCH)
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok());
@@ -837,7 +326,7 @@ pub fn run_shim(tool: &str, args: &[String], opts: ShimInvocationOptions<'_>) ->
 
     let mut command = Vec::with_capacity(1 + args.len());
     command.push(real_bin.to_string_lossy().into_owned());
-    command.extend(args.iter().cloned());
+    command.extend(args.iter().map(|a| a.to_string_lossy().into_owned()));
 
     let run_opts = RunOptions {
         socket_path: paths.socket_path,
@@ -879,7 +368,11 @@ fn resolve_real_binary_from_env(tool: &str, shim_dir: Option<&Path>) -> io::Resu
     resolve_real_binary(tool, &path_env, &current_exe, shim_dir)
 }
 
-fn resolve_and_exec_passthrough(tool: &str, args: &[String], shim_dir: Option<&Path>) -> ExitCode {
+fn resolve_and_exec_passthrough(
+    tool: &str,
+    args: &[OsString],
+    shim_dir: Option<&Path>,
+) -> ExitCode {
     let real_bin = match resolve_real_binary_from_env(tool, shim_dir) {
         Ok(path) => path,
         Err(err) => {
@@ -903,12 +396,16 @@ fn resolve_and_exec_passthrough(tool: &str, args: &[String], shim_dir: Option<&P
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::SubcommandPattern;
+    use crate::core::{GateSpec, ShimClassRule, SubcommandPattern, resolve_bounded_path};
     use std::os::unix::fs::symlink;
 
     fn make_executable(path: &Path) {
         fs::write(path, include_str!("../tests/fixtures/shims/noop.sh")).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn os_args(xs: &[&str]) -> Vec<OsString> {
+        xs.iter().map(OsString::from).collect()
     }
 
     #[test]
@@ -920,99 +417,12 @@ mod tests {
         );
         assert_eq!(
             detect_multicall_invocation(["/opt/shims/cargo", "+nightly", "test", "--lib"]),
-            Some((
-                "cargo".to_string(),
-                vec![
-                    "+nightly".to_string(),
-                    "test".to_string(),
-                    "--lib".to_string()
-                ]
-            ))
+            Some(("cargo".to_string(), os_args(&["+nightly", "test", "--lib"])))
         );
         assert_eq!(
             detect_multicall_invocation(["nix", "--version"]),
-            Some(("nix".to_string(), vec!["--version".to_string()]))
+            Some(("nix".to_string(), os_args(&["--version"])))
         );
-    }
-
-    #[test]
-    fn matches_subcommands_skips_leading_value_flags_and_plus_prefixes() {
-        let nix_rule = ShimToolConfig {
-            subcommands: vec![
-                SubcommandPattern::Single("build".to_string()),
-                SubcommandPattern::Multi(vec!["flake".to_string(), "check".to_string()]),
-            ],
-            value_flags: BTreeMap::from([
-                ("--option".to_string(), 2),
-                ("--extra-experimental-features".to_string(), 1),
-            ]),
-            ..ShimToolConfig::default()
-        };
-
-        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
-
-        assert!(matches_subcommands(&s(&["build"]), &nix_rule));
-        assert!(matches_subcommands(
-            &s(&["--option", "cores", "4", "build"]),
-            &nix_rule
-        ));
-        assert!(matches_subcommands(
-            &s(&["--option", "warn-dirty", "false", "flake", "check"]),
-            &nix_rule
-        ));
-        assert!(matches_subcommands(
-            &s(&["flake", "--impure", "check"]),
-            &nix_rule
-        ));
-        assert!(matches_subcommands(
-            &s(&["--extra-experimental-features=nix-command", "build"]),
-            &nix_rule
-        ));
-        assert!(!matches_subcommands(&s(&["--version"]), &nix_rule));
-        assert!(!matches_subcommands(&s(&["flake", "metadata"]), &nix_rule));
-        assert!(!matches_subcommands(&s(&["eval", "build"]), &nix_rule));
-        assert!(!matches_subcommands(&s(&["--", "build"]), &nix_rule));
-
-        let cargo_rule = ShimToolConfig {
-            subcommands: vec![
-                SubcommandPattern::Single("build".to_string()),
-                SubcommandPattern::Single("test".to_string()),
-            ],
-            value_flags: BTreeMap::from([("-C".to_string(), 1)]),
-            ..ShimToolConfig::default()
-        };
-        assert!(matches_subcommands(&s(&["+nightly", "test"]), &cargo_rule));
-        assert!(matches_subcommands(
-            &s(&["+stable", "--offline", "-C", "dir", "build"]),
-            &cargo_rule
-        ));
-        assert!(!matches_subcommands(
-            &s(&["+nightly", "--version"]),
-            &cargo_rule
-        ));
-        assert!(!matches_subcommands(
-            &s(&["metadata", "--filter-platform", "build"]),
-            &cargo_rule
-        ));
-
-        let cmake_rule = ShimToolConfig {
-            subcommands: vec![SubcommandPattern::Single("--build".to_string())],
-            value_flags: BTreeMap::from([("-S".to_string(), 1), ("-B".to_string(), 1)]),
-            ..ShimToolConfig::default()
-        };
-        assert!(matches_subcommands(&s(&["--build", "out/"]), &cmake_rule));
-        assert!(matches_subcommands(
-            &s(&["-S", ".", "--build", "out/"]),
-            &cmake_rule
-        ));
-        assert!(!matches_subcommands(&s(&["-B", "out/"]), &cmake_rule));
-
-        let match_all_rule = ShimToolConfig {
-            match_all: true,
-            ..ShimToolConfig::default()
-        };
-        assert!(matches_subcommands(&s(&[]), &match_all_rule));
-        assert!(matches_subcommands(&s(&["-j4", "all"]), &match_all_rule));
     }
 
     #[test]
@@ -1074,11 +484,8 @@ mod tests {
         let fake_rg = bin_dir.join("floodgate");
         make_executable(&fake_rg);
 
-        // Symlink to floodgate inside shim_dir.
         symlink(&fake_rg, shim_dir.join("mytool")).unwrap();
-        // Another symlink in an unconfigured dir still pointing to floodgate.
         symlink(&fake_rg, extra_shim_dir.join("mytool")).unwrap();
-        // Real binary in real_dir.
         let real_tool = real_dir.join("mytool");
         make_executable(&real_tool);
 
@@ -1089,144 +496,45 @@ mod tests {
             fs::canonicalize(&real_tool).unwrap()
         );
 
-        // If PATH only contains shims, returns a clear NotFound error instead of looping.
         let loop_only = env::join_paths([&shim_dir, &extra_shim_dir]).unwrap();
         let err = resolve_real_binary("mytool", &loop_only, &fake_rg, Some(&shim_dir)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]
-    fn builtin_nix_passthrough_exempts_lightweight_commands_and_flags() {
-        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+    fn probe_fs_path_resolves_real_symlinks_and_stops_at_8_hops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("realized-target");
+        fs::write(&target, b"ok").unwrap();
 
-        // Typical user config gating `build`, `develop`, `flake check`, `run`, `fmt`, `eval`.
-        let subcmd_rule = ShimToolConfig {
-            subcommands: vec![
-                SubcommandPattern::Single("build".to_string()),
-                SubcommandPattern::Single("develop".to_string()),
-                SubcommandPattern::Single("run".to_string()),
-                SubcommandPattern::Single("fmt".to_string()),
-                SubcommandPattern::Single("eval".to_string()),
-                SubcommandPattern::Multi(vec!["flake".to_string(), "check".to_string()]),
-            ],
-            ..ShimToolConfig::default()
-        };
-
-        // Also verify `match_all: true` still exempts lightweight built-in commands.
-        let match_all_rule = ShimToolConfig {
-            match_all: true,
-            ..ShimToolConfig::default()
-        };
-
-        for rule in [&subcmd_rule, &match_all_rule] {
-            for exempt in [
-                &["develop", "--command", "bb", "check"][..],
-                &["develop", "-c", "git", "perf", "push"],
-                &["develop", ".#analysis", "--command", "ast-grep"],
-                &["develop", ".#default", "--impure", "-c", "true"],
-                &[
-                    "--option",
-                    "warn-dirty",
-                    "false",
-                    "develop",
-                    "--command",
-                    "sh",
-                ],
-                &["shell", "nixpkgs#jq", "-c", "jq", "."],
-                &["shell", "nixpkgs#jq", "--command", "jq", "."],
-                &["run", ".#tool"],
-                &[
-                    "--extra-experimental-features",
-                    "nix-command flakes",
-                    "run",
-                    "github:org/repo",
-                    "--",
-                    "verify",
-                    "--json",
-                ],
-                &["eval", ".#packages.aarch64-darwin.default.name"],
-                &[
-                    "--extra-experimental-features",
-                    "nix-command",
-                    "eval",
-                    "--raw",
-                    ".#x",
-                ],
-                &["fmt"],
-                &["fmt", "--", "--check"],
-                &["flake", "metadata"],
-                &["flake", "show", "--json"],
-                &["flake", "info"],
-                &["path-info", ".#default"],
-                &["derivation", "show", ".#default"],
-                &["build", "--dry-run", ".#default"],
-                &["build", ".#default", "--dry-run"],
-                &["flake", "check", "--dry-run"],
-                &["--version"],
-            ] {
-                assert!(
-                    !should_gate_invocation("nix", &s(exempt), rule),
-                    "expected `nix {}` to pass through without gating",
-                    exempt.join(" ")
-                );
-            }
-
-            // Heavy Nix invocations MUST remain gated.
-            for heavy in [
-                &["build", ".#default"][..],
-                &[
-                    "build",
-                    "--out-link",
-                    "/repo/.direnv/flake-profile",
-                    ".#dev",
-                ],
-                &["flake", "check"],
-                &["develop"],
-                &["develop", ".#analysis"],
-                &["--option", "extra-arg", "--dry-run", "build", ".#default"],
-                &["build", ".#default", "--", "--dry-run"],
-            ] {
-                assert!(
-                    should_gate_invocation("nix", &s(heavy), rule),
-                    "expected `nix {}` to be gated",
-                    heavy.join(" ")
-                );
-            }
+        let mut prev = target.clone();
+        for idx in (0..9).rev() {
+            let link = tmp.path().join(format!("link-{idx}"));
+            symlink(&prev, &link).unwrap();
+            prev = link;
         }
 
-        // Disabling `builtin_passthrough` lets explicit subcommands gate even `nix fmt`.
-        let no_builtin = ShimToolConfig {
-            builtin_passthrough: false,
-            passthrough_flags: vec!["--custom-dry".to_string()],
-            passthrough_subcommands: vec![SubcommandPattern::Multi(vec![
-                "develop".to_string(),
-                "--command".to_string(),
-            ])],
-            ..subcmd_rule
-        };
-        assert!(should_gate_invocation("nix", &s(&["fmt"]), &no_builtin));
-        assert!(should_gate_invocation(
-            "nix",
-            &s(&["build", "--dry-run"]),
-            &no_builtin
-        ));
-        assert!(!should_gate_invocation(
-            "nix",
-            &s(&["build", "--custom-dry"]),
-            &no_builtin
-        ));
-        assert!(!should_gate_invocation(
-            "nix",
-            &s(&["develop", ".#dev", "--command", "true"]),
-            &no_builtin
-        ));
+        // 8 hops (`link-1` -> ... -> `link-8` -> `realized-target`) succeeds.
+        assert_eq!(
+            resolve_bounded_path(&tmp.path().join("link-1"), None, probe_fs_path),
+            Some(target.clone())
+        );
+        // 9 hops (`link-0` -> ... -> `realized-target`) fails cleanly.
+        assert_eq!(
+            resolve_bounded_path(&tmp.path().join("link-0"), None, probe_fs_path),
+            None
+        );
+        // Dangling symlink fails cleanly.
+        let dangling = tmp.path().join("dangling");
+        symlink(tmp.path().join("does-not-exist"), &dangling).unwrap();
+        assert_eq!(resolve_bounded_path(&dangling, None, probe_fs_path), None);
     }
 
     #[test]
-    fn resolve_shim_priority_class_demotes_direnv_and_promotes_interactive_tty() {
-        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+    fn classify_shim_invocation_handles_priority_rules_and_tool_provenance() {
         let no_env = |_: &str| false;
         let direnv_env = |k: &str| k == "DIRENV_IN_ENVRC";
+        let no_fs = |_: &Path| PathProbe::Missing;
 
         let rule = ShimToolConfig {
             subcommands: vec![
@@ -1236,132 +544,52 @@ mod tests {
             ..ShimToolConfig::default()
         };
 
-        // 1. `.direnv/` out-link argument demotes to Batch even when TTY is true.
-        let direnv_args = s(&[
-            "build",
-            "--out-link",
-            "/repo/.direnv/flake-profile-abc",
-            ".#devShells",
-        ]);
-        let ctx_direnv_arg = ShimInvocationContext {
-            tool: "nix",
-            args: &direnv_args,
-            env_class: None,
-            env_present: &no_env,
-            ancestors: &[],
-            is_interactive_tty: true,
-        };
-        assert_eq!(
-            resolve_shim_priority_class(&ctx_direnv_arg, &rule),
-            PriorityClass::Batch
-        );
-
-        // 2. `DIRENV_IN_ENVRC` env var demotes to Batch.
-        let build_args = s(&["build", ".#default"]);
-        let ctx_direnv_env = ShimInvocationContext {
-            tool: "nix",
-            args: &build_args,
+        let ctx_direnv = ShimClassifyContext {
             env_class: None,
             env_present: &direnv_env,
             ancestors: &[],
             is_interactive_tty: true,
+            cwd: None,
+            probe_path: &no_fs,
+            nix_store_prefix: Path::new(DEFAULT_NIX_STORE_PREFIX),
         };
+        let res =
+            classify_shim_invocation("nix", &os_args(&["build", ".#default"]), &rule, &ctx_direnv);
         assert_eq!(
-            resolve_shim_priority_class(&ctx_direnv_env, &rule),
-            PriorityClass::Batch
+            res.decision,
+            ShimDecision::Gate(GateSpec {
+                priority: PriorityClass::Batch
+            })
         );
 
-        // 3. `direnv` ancestor demotes to Batch.
-        let direnv_ancestors = s(&["nix", "sh", "direnv", "zed"]);
-        let ctx_direnv_ancestor = ShimInvocationContext {
-            tool: "nix",
-            args: &build_args,
-            env_class: None,
-            env_present: &no_env,
-            ancestors: &direnv_ancestors,
-            is_interactive_tty: false,
-        };
-        assert_eq!(
-            resolve_shim_priority_class(&ctx_direnv_ancestor, &rule),
-            PriorityClass::Batch
-        );
-
-        // 4. Interactive TTY without direnv signals promotes to Interactive.
-        let check_args = s(&["flake", "check"]);
-        let ctx_tty = ShimInvocationContext {
-            tool: "nix",
-            args: &check_args,
-            env_class: None,
-            env_present: &no_env,
-            ancestors: &s(&["nix", "zsh"]),
-            is_interactive_tty: true,
-        };
-        assert_eq!(
-            resolve_shim_priority_class(&ctx_tty, &rule),
-            PriorityClass::Interactive
-        );
-
-        // 5. Non-TTY non-direnv invocation (e.g., agent PR check) stays Normal (ahead of Batch).
-        let ctx_agent = ShimInvocationContext {
-            tool: "nix",
-            args: &check_args,
-            env_class: None,
-            env_present: &no_env,
-            ancestors: &s(&["nix", "sh"]),
-            is_interactive_tty: false,
-        };
-        assert_eq!(
-            resolve_shim_priority_class(&ctx_agent, &rule),
-            PriorityClass::Normal
-        );
-
-        // 6. Explicit FLOODGATE_CLASS (including `bulk` alias) wins over everything.
-        let ctx_env_override = ShimInvocationContext {
-            tool: "nix",
-            args: &check_args,
-            env_class: Some("bulk"),
-            env_present: &no_env,
-            ancestors: &[],
-            is_interactive_tty: true,
-        };
-        assert_eq!(
-            resolve_shim_priority_class(&ctx_env_override, &rule),
-            PriorityClass::Batch
-        );
-
-        // 7. Custom `class_rules` take precedence over built-in rules.
         let custom_rule = ShimToolConfig {
-            class_rules: vec![
-                ShimClassRule {
-                    class: PriorityClass::Interactive,
-                    subcommands: vec![SubcommandPattern::Multi(vec![
-                        "flake".to_string(),
-                        "check".to_string(),
-                    ])],
-                    args_contain: Vec::new(),
-                    ancestors: Vec::new(),
-                    env_present: Vec::new(),
-                    tty: None,
-                },
-                ShimClassRule {
-                    class: PriorityClass::Batch,
-                    subcommands: Vec::new(),
-                    args_contain: vec!["--bulk-tag".to_string()],
-                    ancestors: Vec::new(),
-                    env_present: Vec::new(),
-                    tty: None,
-                },
-            ],
+            class_rules: vec![ShimClassRule {
+                class: PriorityClass::Interactive,
+                subcommands: vec![SubcommandPattern::Multi(vec![
+                    "flake".to_string(),
+                    "check".to_string(),
+                ])],
+                args_contain: Vec::new(),
+                ancestors: Vec::new(),
+                env_present: Vec::new(),
+                tty: None,
+            }],
             ..rule
         };
-        assert_eq!(
-            resolve_shim_priority_class(&ctx_agent, &custom_rule),
-            PriorityClass::Interactive
+        let ctx_agent = ShimClassifyContext::minimal(&no_env, &no_fs);
+        let res_custom = classify_shim_invocation(
+            "nix",
+            &os_args(&["flake", "check"]),
+            &custom_rule,
+            &ctx_agent,
         );
-    }
+        assert_eq!(
+            res_custom.decision,
+            ShimDecision::Gate(GateSpec {
+                priority: PriorityClass::Interactive
+            })
+        );
 
-    #[test]
-    fn extract_tool_and_subcommand_parses_nix_and_cargo_flags() {
         let nix_cmd: Vec<String> = [
             "/nix/var/nix/profiles/default/bin/nix",
             "--option",
@@ -1393,15 +621,6 @@ mod tests {
         assert_eq!(
             extract_tool_and_subcommand(&cargo_cmd, None),
             (Some("cargo".to_string()), Some("nextest run".to_string()))
-        );
-
-        let simple_cmd: Vec<String> = ["cargo", "test", "--all-targets"]
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        assert_eq!(
-            extract_tool_and_subcommand(&simple_cmd, None),
-            (Some("cargo".to_string()), Some("test".to_string()))
         );
     }
 }

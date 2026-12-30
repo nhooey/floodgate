@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - single-pass-argv-scanner-and-decision-table
 touches:

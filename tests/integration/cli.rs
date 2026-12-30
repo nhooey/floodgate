@@ -522,3 +522,151 @@ fn taskpolicy_background_eperm_falls_back_gracefully() {
 
     handle.stop().unwrap();
 }
+
+#[test]
+fn shim_dry_run_emits_structured_decision_without_spawning_tool() {
+    let tmp = TempDir::new().unwrap();
+    let empty_xdg = tmp.path().join("empty-xdg");
+    let fake_bin_dir = tmp.path().join("fake-bin");
+    fs::create_dir_all(&empty_xdg).unwrap();
+    fs::create_dir_all(&fake_bin_dir).unwrap();
+
+    // Put executable sentinel binaries for `nix` and `cargo` first on PATH.
+    // If `--dry-run` ever spawns either tool, `sentinel` is created.
+    let sentinel = tmp.path().join("spawned.sentinel");
+    let script = format!(
+        "#!/bin/sh\necho spawned > '{}'\nexit 99\n",
+        sentinel.display()
+    );
+    for tool in ["nix", "cargo"] {
+        let p = fake_bin_dir.join(tool);
+        fs::write(&p, &script).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let path_env = std::env::join_paths([&fake_bin_dir]).unwrap();
+
+    // 1. Human output for `nix --log-format bar --max-jobs 4 build .#pkg`.
+    let human_out = floodgate_cmd()
+        .env("XDG_CONFIG_HOME", &empty_xdg)
+        .env("PATH", &path_env)
+        .env_remove("FLOODGATE_ACTIVE")
+        .env_remove("FLOODGATE_DISABLE")
+        .env_remove("FLOODGATE_CLASS")
+        .args([
+            "shim",
+            "nix",
+            "--dry-run",
+            "--",
+            "--log-format",
+            "bar",
+            "--max-jobs",
+            "4",
+            "build",
+            ".#pkg",
+        ])
+        .output()
+        .expect("run shim nix --dry-run");
+    assert!(
+        human_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&human_out.stderr)
+    );
+    let human_stdout = String::from_utf8_lossy(&human_out.stdout);
+    assert!(human_stdout.contains("decision:   gate"), "{human_stdout}");
+    assert!(human_stdout.contains("tool:       nix"), "{human_stdout}");
+    assert!(human_stdout.contains("subcommand: build"), "{human_stdout}");
+    assert!(human_stdout.contains("priority:"), "{human_stdout}");
+    assert!(human_stdout.contains("reason:"), "{human_stdout}");
+    assert!(!sentinel.exists(), "nix binary must not be spawned");
+
+    // 2. JSON output for `nix build .#pkg`.
+    let nix_json_out = floodgate_cmd()
+        .env("XDG_CONFIG_HOME", &empty_xdg)
+        .env("PATH", &path_env)
+        .env_remove("FLOODGATE_ACTIVE")
+        .env_remove("FLOODGATE_DISABLE")
+        .env_remove("FLOODGATE_CLASS")
+        .args(["shim", "nix", "--dry-run", "--json", "--", "build", ".#pkg"])
+        .output()
+        .expect("run shim nix --dry-run --json");
+    assert!(
+        nix_json_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&nix_json_out.stderr)
+    );
+    let nix_json: serde_json::Value = serde_json::from_slice(&nix_json_out.stdout).unwrap();
+    assert_eq!(nix_json["decision"], "gate");
+    assert_eq!(nix_json["tool"], "nix");
+    assert_eq!(nix_json["subcommand"], "build");
+    assert!(nix_json["priority"].is_string());
+    assert!(nix_json["reason"].is_string());
+    assert!(!sentinel.exists(), "nix binary must not be spawned");
+
+    // 3. JSON output for fast-lane `cargo +nightly -p foo check`.
+    let cargo_json_out = floodgate_cmd()
+        .env("XDG_CONFIG_HOME", &empty_xdg)
+        .env("PATH", &path_env)
+        .env_remove("FLOODGATE_ACTIVE")
+        .env_remove("FLOODGATE_DISABLE")
+        .env_remove("FLOODGATE_CLASS")
+        .args([
+            "shim",
+            "cargo",
+            "--dry-run",
+            "--json",
+            "--",
+            "+nightly",
+            "-p",
+            "foo",
+            "check",
+        ])
+        .output()
+        .expect("run shim cargo --dry-run --json");
+    assert!(
+        cargo_json_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cargo_json_out.stderr)
+    );
+    let cargo_json: serde_json::Value = serde_json::from_slice(&cargo_json_out.stdout).unwrap();
+    assert_eq!(cargo_json["decision"], "fast-lane");
+    assert_eq!(cargo_json["tool"], "cargo");
+    assert_eq!(cargo_json["subcommand"], "check");
+    assert!(cargo_json["priority"].is_string());
+    assert!(cargo_json["reason"].is_string());
+    assert!(!sentinel.exists(), "cargo binary must not be spawned");
+
+    // 4. JSON output for multi-word passthrough `nix flake metadata`.
+    let meta_out = floodgate_cmd()
+        .env("XDG_CONFIG_HOME", &empty_xdg)
+        .env("PATH", &path_env)
+        .env_remove("FLOODGATE_ACTIVE")
+        .env_remove("FLOODGATE_DISABLE")
+        .env_remove("FLOODGATE_CLASS")
+        .args([
+            "shim",
+            "nix",
+            "--dry-run",
+            "--json",
+            "--",
+            "flake",
+            "metadata",
+        ])
+        .output()
+        .expect("run shim nix flake metadata --dry-run --json");
+    assert!(meta_out.status.success());
+    let meta_json: serde_json::Value = serde_json::from_slice(&meta_out.stdout).unwrap();
+    assert_eq!(meta_json["decision"], "passthrough");
+    assert_eq!(meta_json["tool"], "nix");
+    assert_eq!(meta_json["subcommand"], "flake metadata");
+    assert!(!sentinel.exists(), "nix binary must not be spawned");
+
+    // 5. `--json` without `--dry-run` is rejected by CLI parsing.
+    let bad_args = floodgate_cmd()
+        .env("XDG_CONFIG_HOME", &empty_xdg)
+        .args(["shim", "nix", "--json", "--", "build", ".#pkg"])
+        .output()
+        .expect("run shim nix --json without --dry-run");
+    assert!(!bad_args.status.success());
+    assert!(!sentinel.exists(), "nix binary must not be spawned");
+}

@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - shipped-defaults-yaml-and-xdg-paths
 touches:

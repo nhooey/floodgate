@@ -6,6 +6,7 @@ pub mod idle_gate;
 pub mod pressure;
 pub mod query;
 pub mod scheduler;
+pub mod shim_classify;
 pub mod types;
 
 pub use budget::{
@@ -29,6 +30,14 @@ pub use scheduler::{
     GateEvent, GateState, Holder, HolderSummary, QueuedRequest, compute_jobserver_delta,
     compute_leaked_tokens, compute_queue_block_reason, effective_priority_rank, format_wait_reason,
     queue_sort_key, update_holder_health,
+};
+pub use shim_classify::{
+    DEFAULT_NIX_STORE_PREFIX, GateSpec, MAX_SYMLINK_HOPS, ParsedFlag, ParsedToolArgs, PathProbe,
+    ShimClassRule, ShimClassification, ShimClassifyContext, ShimDecision, ShimDryRunReport,
+    ShimToolConfig, SubcommandPattern, builtin_flag_arities, classify_shim_invocation,
+    extract_tool_and_subcommand, format_dry_run_report, is_nixbase32_store_path,
+    is_nixbase32_store_path_in, parse_env_priority_class, parse_env_priority_class_opt,
+    parse_tool_args, resolve_bounded_path, resolve_priority_class,
 };
 pub use types::{
     Band, BudgetPolicyConfig, CpuTicks, DecompressBands, EventsPolicyConfig, HardwareTopology,

@@ -9,8 +9,11 @@ use floodgate::core::{ControllerState, PriorityClass, step};
 use floodgate::daemon::{DaemonConfig, run_daemon_foreground_with_factory};
 use floodgate::format::format_status;
 use floodgate::paths::GatePaths;
-use floodgate::shim::{ShimInvocationOptions, detect_multicall_invocation, run_shim};
+use floodgate::shim::{
+    ShimInvocationOptions, detect_multicall_invocation, run_shim, run_shim_dry_run,
+};
 use floodgate::telemetry::{NativeTelemetry, TelemetrySource};
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -261,14 +264,22 @@ enum Commands {
         action: ConfigCommands,
     },
 
-    /// Run in shim mode for a named tool (useful for testing and explicit dispatch).
+    /// Run in shim mode for a named tool (or inspect classification with `--dry-run`).
     Shim {
         /// Tool name to look up in `shims:` configuration and resolve on `PATH`.
         tool: String,
 
+        /// Classify the invocation against active config and environment without executing the tool or contacting the daemon.
+        #[arg(long)]
+        dry_run: bool,
+
+        /// Emit machine-readable JSON output (requires `--dry-run`).
+        #[arg(long, requires = "dry_run")]
+        json: bool,
+
         /// Arguments passed through to the target tool.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
+        args: Vec<OsString>,
     },
 
     /// Stream server-filtered daemon domain events matching a CEL predicate.
@@ -760,16 +771,27 @@ fn main() -> ExitCode {
                 }
             },
         },
-        Commands::Shim { tool, args } => run_shim(
-            &tool,
-            &args,
-            ShimInvocationOptions {
-                config_path: cli.config.as_deref(),
-                socket: cli.socket,
-                status_file: cli.status_file,
-                jobserver_fifo: cli.jobserver_fifo,
-            },
-        ),
+        Commands::Shim {
+            tool,
+            dry_run,
+            json,
+            args,
+        } => {
+            if dry_run {
+                run_shim_dry_run(&tool, &args, cli.config.as_deref(), json)
+            } else {
+                run_shim(
+                    &tool,
+                    &args,
+                    ShimInvocationOptions {
+                        config_path: cli.config.as_deref(),
+                        socket: cli.socket,
+                        status_file: cli.status_file,
+                        jobserver_fifo: cli.jobserver_fifo,
+                    },
+                )
+            }
+        }
         Commands::Subscribe {
             where_expr,
             since_seq,
@@ -974,12 +996,49 @@ mod tests {
         .expect("shim subcommand should parse");
         assert_eq!(parsed.config, Some(PathBuf::from("/tmp/test.yaml")));
         match parsed.command {
-            Commands::Shim { tool, args } => {
+            Commands::Shim {
+                tool,
+                dry_run,
+                json,
+                args,
+            } => {
                 assert_eq!(tool, "mytool");
+                assert!(!dry_run);
+                assert!(!json);
                 assert_eq!(args, vec!["--option", "k", "v", "build"]);
             }
             other => panic!("expected Shim command, got {other:?}"),
         }
+
+        let dry = Cli::try_parse_from([
+            "floodgate",
+            "shim",
+            "nix",
+            "--dry-run",
+            "--json",
+            "--",
+            "build",
+            ".#pkg",
+        ])
+        .expect("shim --dry-run --json should parse");
+        match dry.command {
+            Commands::Shim {
+                tool,
+                dry_run,
+                json,
+                args,
+            } => {
+                assert_eq!(tool, "nix");
+                assert!(dry_run);
+                assert!(json);
+                assert_eq!(args, vec!["build", ".#pkg"]);
+            }
+            other => panic!("expected Shim command, got {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["floodgate", "shim", "nix", "--json", "--", "build"]).is_err()
+        );
     }
 
     #[test]

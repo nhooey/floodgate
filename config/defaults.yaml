@@ -153,4 +153,266 @@ supervisor:
   max-override-ttl: 1h
 
 # Per-tool multi-call shim definitions.
-shims: {}
+shims:
+  nix:
+    subcommands:
+      - build
+      - develop
+      - shell
+      - print-dev-env
+      - [flake, check]
+      - [profile, install]
+      - [profile, upgrade]
+    passthrough-subcommands:
+      - eval
+      - fmt
+      - [flake, metadata]
+      - [flake, show]
+      - [flake, info]
+      - path-info
+      - search
+      - [derivation, show]
+      - [develop, --command]
+      - [develop, -c]
+      - [shell, --command]
+      - [shell, -c]
+      - run
+      - help
+    passthrough-flags:
+      - --dry-run
+      - --version
+      - --help
+    value-flags:
+      --option: 2
+      --arg: 2
+      --argstr: 2
+      --override-input: 2
+      --log-format: 1
+      --max-jobs: 1
+      -j: 1
+      --cores: 1
+      --eval-store: 1
+      --store: 1
+      --out-link: 1
+      -o: 1
+      -I: 1
+      --profile: 1
+      --file: 1
+      -f: 1
+      --expr: 1
+      -e: 1
+      --extra-experimental-features: 1
+      --experimental-features: 1
+      --inputs-from: 1
+    skip-plus-prefix: false
+    inject-jobserver: false
+
+  cargo:
+    subcommands:
+      - build
+      - test
+      - bench
+      - run
+      - doc
+      - install
+      - clippy
+      - [nextest, run]
+      - llvm-cov
+      - publish
+      - package
+      - miri
+    fast-lane-subcommands:
+      - check
+    passthrough-subcommands:
+      - metadata
+      - tree
+      - fmt
+      - locate-project
+      - pkgid
+      - verify-project
+      - clean
+      - search
+      - help
+    passthrough-flags:
+      - --version
+      - -V
+      - --help
+      - -h
+    value-flags:
+      -C: 1
+      -p: 1
+      --package: 1
+      --manifest-path: 1
+      --target-dir: 1
+      --target: 1
+      --config: 1
+      --color: 1
+      -Z: 1
+    skip-plus-prefix: true
+    inject-jobserver: true
+
+  npm:
+    subcommands:
+      - [run, build]
+      - [run, test]
+      - [run, lint]
+      - [run, typecheck]
+      - [run, check]
+      - test
+      - t
+      - ci
+      - install
+      - i
+      - rebuild
+      - pack
+      - publish
+      - build
+    passthrough-subcommands:
+      - help
+      - ls
+      - list
+      - view
+      - info
+      - show
+      - config
+      - whoami
+      - ping
+      - doctor
+      - outdated
+      - explain
+      - why
+      - root
+      - prefix
+      - bin
+      - version
+    passthrough-flags:
+      - --version
+      - -v
+      - --help
+      - -h
+      - --dry-run
+    value-flags:
+      --prefix: 1
+      -C: 1
+      --workspace: 1
+      -w: 1
+    skip-plus-prefix: false
+    inject-jobserver: false
+
+  pnpm:
+    subcommands:
+      - build
+      - test
+      - t
+      - install
+      - i
+      - rebuild
+      - pack
+      - publish
+      - [run, build]
+      - [run, test]
+      - [run, lint]
+      - [run, typecheck]
+      - [run, check]
+      - typecheck
+      - lint
+    passthrough-subcommands:
+      - help
+      - ls
+      - list
+      - view
+      - info
+      - config
+      - whoami
+      - root
+      - bin
+      - why
+      - outdated
+      - env
+      - store
+    passthrough-flags:
+      - --version
+      - -v
+      - --help
+      - -h
+      - --dry-run
+    value-flags:
+      --filter: 1
+      -F: 1
+      --dir: 1
+      -C: 1
+    skip-plus-prefix: false
+    inject-jobserver: false
+
+  nix-build:
+    match-all: true
+    passthrough-flags:
+      - --dry-run
+      - --version
+      - --help
+    value-flags:
+      --option: 2
+      --arg: 2
+      --argstr: 2
+      --out-link: 1
+      -o: 1
+      -I: 1
+      -A: 1
+      --attr: 1
+      --max-jobs: 1
+      -j: 1
+      --cores: 1
+      --log-format: 1
+      --eval-store: 1
+    skip-plus-prefix: false
+    inject-jobserver: false
+
+  make:
+    match-all: true
+    passthrough-subcommands:
+      - help
+    passthrough-flags:
+      - -n
+      - --dry-run
+      - --just-print
+      - --recon
+      - -q
+      - --question
+      - --version
+      - -v
+      - --help
+      - -h
+    value-flags:
+      -C: 1
+      --directory: 1
+      -f: 1
+      --file: 1
+      --makefile: 1
+      -I: 1
+      --include-dir: 1
+    skip-plus-prefix: false
+    inject-jobserver: true
+
+  pytest:
+    match-all: true
+    passthrough-flags:
+      - --collect-only
+      - --co
+      - --version
+      - -V
+      - --help
+      - -h
+      - --markers
+      - --fixtures
+      - --setup-plan
+    value-flags:
+      -k: 1
+      -m: 1
+      -c: 1
+      -o: 1
+      --override-ini: 1
+      -n: 1
+      --numprocesses: 1
+      --rootdir: 1
+    skip-plus-prefix: false
+    inject-jobserver: false
