@@ -1,9 +1,9 @@
 use crate::core::{
     Band, BudgetPolicyConfig, EventsPolicyConfig, HealthPolicyConfig, HysteresisConfig,
-    MemoryPolicyConfig, PolicyConfig, PressureState, PriorityClass, PriorityPolicyConfig,
-    SamplingConfig, StarvationConfig, StateBudgetPolicy, SupervisorPolicyConfig,
-    ThermalPolicyConfig,
+    MemoryPolicyConfig, PolicyConfig, PressureState, PriorityPolicyConfig, SamplingConfig,
+    StarvationConfig, StateBudgetPolicy, SupervisorPolicyConfig, ThermalPolicyConfig,
 };
+pub use crate::core::{ShimClassRule, ShimToolConfig, SubcommandPattern};
 use cli_plugin_config::{LoadSpec, Loaded, NamedYaml};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -16,14 +16,6 @@ pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 
 /// Tracked default configuration embedded directly from `config/defaults.yaml`.
 pub const DEFAULTS_YAML: &str = include_str!("../config/defaults.yaml");
-
-const fn serde_true() -> bool {
-    true
-}
-
-fn is_true(v: &bool) -> bool {
-    *v
-}
 
 /// Errors returned while loading or validating a YAML configuration file.
 #[derive(Debug)]
@@ -70,145 +62,6 @@ impl From<serde_yaml_ng::Error> for ConfigError {
 pub fn default_config_path() -> Result<PathBuf, ConfigError> {
     crate::paths::xdg_config_path(APP_NAME)
         .map_err(|err| ConfigError::Loader(cli_plugin_config::ConfigError::Xdg(err.to_string())))
-}
-
-/// Subcommand trigger pattern for a shimmed tool: either a single token (`"build"`, `"--build"`)
-/// or a multi-word sequence (`["flake", "check"]`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum SubcommandPattern {
-    Single(String),
-    Multi(Vec<String>),
-}
-
-impl SubcommandPattern {
-    /// Return the pattern tokens as a slice of string slices.
-    pub fn tokens(&self) -> Vec<&str> {
-        match self {
-            Self::Single(s) => vec![s.as_str()],
-            Self::Multi(items) => items.iter().map(String::as_str).collect(),
-        }
-    }
-}
-
-/// Conditional priority-class override rule for a shimmed tool.
-///
-/// A rule matches when all specified predicates match (logical AND across fields, logical OR
-/// within each list field). The first matching rule selects `class`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct ShimClassRule {
-    /// Priority class assigned when this rule matches (`interactive`, `normal`, `batch`/`bulk`, `idle`).
-    pub class: PriorityClass,
-
-    /// Optional subcommand patterns that must match (any pattern satisfies).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub subcommands: Vec<SubcommandPattern>,
-
-    /// Optional substrings that must appear in at least one argument before `--`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub args_contain: Vec<String>,
-
-    /// Optional ancestor process names (normalized basename) where any match satisfies.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub ancestors: Vec<String>,
-
-    /// Optional environment variable names that must be set and non-empty (any match satisfies).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub env_present: Vec<String>,
-
-    /// Optional interactive terminal requirement (`true` requires TTY, `false` requires non-TTY).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tty: Option<bool>,
-}
-
-impl ShimClassRule {
-    pub fn has_predicate(&self) -> bool {
-        !self.subcommands.is_empty()
-            || !self.args_contain.is_empty()
-            || !self.ancestors.is_empty()
-            || !self.env_present.is_empty()
-            || self.tty.is_some()
-    }
-}
-
-/// Configuration for a single tool shimmed via `floodgate`'s multi-call `argv[0]` dispatcher.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct ShimToolConfig {
-    /// Subcommand sequences that trigger gating (e.g. `["build", ["flake", "check"]]`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub subcommands: Vec<SubcommandPattern>,
-
-    /// Subcommand sequences that bypass gating immediately (overrides `subcommands` and `match_all`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub passthrough_subcommands: Vec<SubcommandPattern>,
-
-    /// Flags (before `--`) that bypass gating immediately (e.g. `"--dry-run"`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub passthrough_flags: Vec<String>,
-
-    /// Apply built-in lightweight passthrough rules for known tools such as `nix` (default: true).
-    #[serde(default = "serde_true", skip_serializing_if = "is_true")]
-    pub builtin_passthrough: bool,
-
-    /// When true, gate every invocation of this tool regardless of arguments (except passthroughs).
-    #[serde(default)]
-    pub match_all: bool,
-
-    /// Leading flags that consume a fixed number of following value tokens before the subcommand
-    /// (e.g. `{"--option": 2, "-C": 1}`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub value_flags: BTreeMap<String, usize>,
-
-    /// Skip leading `+...` tokens (such as toolchain selectors like `+nightly`) before matching.
-    #[serde(default = "serde_true")]
-    pub skip_plus_prefix: bool,
-
-    /// Default priority class when `FLOODGATE_CLASS` is not set and no class rule matches.
-    #[serde(default)]
-    pub class: PriorityClass,
-
-    /// Ordered priority-class override rules evaluated before built-in rules and `class`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub class_rules: Vec<ShimClassRule>,
-
-    /// Apply built-in bulk/interactive priority rules (demote `.direnv` / `direnv` builds to
-    /// `batch` and promote interactive TTY invocations to `interactive`; default: true).
-    #[serde(default = "serde_true", skip_serializing_if = "is_true")]
-    pub builtin_class_rules: bool,
-
-    /// Whether to inject GNU Make 4.4 FIFO jobserver flags (`MAKEFLAGS` / `CARGO_MAKEFLAGS`).
-    #[serde(default)]
-    pub inject_jobserver: bool,
-
-    /// Per-tool environment variable overrides (`${SLOTS}` expanded; `null` unsets the variable).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env: BTreeMap<String, Option<String>>,
-
-    /// Optional extra arguments appended when invoking this shimmed tool (`${SLOTS}` expanded).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub args: Vec<String>,
-}
-
-impl Default for ShimToolConfig {
-    fn default() -> Self {
-        Self {
-            subcommands: Vec::new(),
-            passthrough_subcommands: Vec::new(),
-            passthrough_flags: Vec::new(),
-            builtin_passthrough: true,
-            match_all: false,
-            value_flags: BTreeMap::new(),
-            skip_plus_prefix: true,
-            class: PriorityClass::Normal,
-            class_rules: Vec::new(),
-            builtin_class_rules: true,
-            inject_jobserver: false,
-            env: BTreeMap::new(),
-            args: Vec::new(),
-        }
-    }
 }
 
 /// Top-level YAML configuration for `floodgate`, deserialized directly from `config/defaults.yaml`
@@ -600,9 +453,9 @@ fn validate_shims(shims: &BTreeMap<String, ShimToolConfig>) -> Result<(), Config
                 "shims.{tool}: cannot define a shim rule for '{APP_NAME}' itself"
             )));
         }
-        if !rule.match_all && rule.subcommands.is_empty() {
+        if !rule.match_all && rule.subcommands.is_empty() && rule.fast_lane_subcommands.is_empty() {
             return Err(ConfigError::Validation(format!(
-                "shims.{tool}: must set match-all: true or declare at least one subcommand"
+                "shims.{tool}: must set match-all: true or declare at least one subcommand or fast-lane-subcommand"
             )));
         }
         for (idx, pat) in rule.subcommands.iter().enumerate() {
@@ -610,6 +463,14 @@ fn validate_shims(shims: &BTreeMap<String, ShimToolConfig>) -> Result<(), Config
             if tokens.is_empty() || tokens.iter().any(|t| t.is_empty()) {
                 return Err(ConfigError::Validation(format!(
                     "shims.{tool}.subcommands[{idx}]: pattern must contain only non-empty tokens"
+                )));
+            }
+        }
+        for (idx, pat) in rule.fast_lane_subcommands.iter().enumerate() {
+            let tokens = pat.tokens();
+            if tokens.is_empty() || tokens.iter().any(|t| t.is_empty()) {
+                return Err(ConfigError::Validation(format!(
+                    "shims.{tool}.fast-lane-subcommands[{idx}]: pattern must contain only non-empty tokens"
                 )));
             }
         }
@@ -683,7 +544,7 @@ fn validate_shims(shims: &BTreeMap<String, ShimToolConfig>) -> Result<(), Config
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::QosTier;
+    use crate::core::{PriorityClass, QosTier};
 
     #[test]
     fn config_rejects_unknown_keys_and_inverted_bands() {
@@ -942,14 +803,24 @@ priority:
     }
 
     #[test]
-    fn shims_section_defaults_empty_and_validates_rules() {
+    fn shims_section_defaults_cover_builtin_tools_and_validate_rules() {
         let default_cfg = Config::default();
-        assert!(default_cfg.shims.is_empty());
+        for tool in ["nix", "cargo", "npm", "pnpm", "nix-build", "make", "pytest"] {
+            assert!(
+                default_cfg.shims.contains_key(tool),
+                "expected default shim entry for {tool}"
+            );
+        }
+        assert!(
+            default_cfg.shims["cargo"]
+                .fast_lane_subcommands
+                .contains(&SubcommandPattern::Single("check".to_string()))
+        );
 
         let yaml = include_str!("../tests/fixtures/config/shims-valid.yaml");
         let cfg = Config::from_yaml_str(yaml).expect("valid shims YAML should load");
         assert_eq!(cfg.shim_dir, Some(PathBuf::from("/tmp/rg-shims")));
-        assert_eq!(cfg.shims.len(), 3);
+        assert_eq!(cfg.shims.len(), default_cfg.shims.len() + 3);
         let nix_rule = &cfg.shims["my-nix"];
         assert!(!nix_rule.inject_jobserver);
         assert_eq!(nix_rule.value_flags.get("--option"), Some(&2));
@@ -963,6 +834,13 @@ priority:
         let serialized = cfg.to_yaml_string().unwrap();
         let reparsed = Config::from_yaml_str(&serialized).unwrap();
         assert_eq!(reparsed, cfg);
+
+        // Invalid fast-lane subcommand with empty token is rejected.
+        let bad_fast_lane = "shims:\n  custom:\n    fast-lane-subcommands: [\"\"]\n";
+        assert!(matches!(
+            Config::from_yaml_str(bad_fast_lane),
+            Err(ConfigError::Validation(_))
+        ));
 
         // Invalid rules are rejected.
         for (name, raw) in [
