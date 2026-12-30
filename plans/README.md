@@ -7,9 +7,9 @@ Run `plans status` for rollups, `plans ready` for unblocked work waves, and `pla
 
 | Plan | Kind | Essence |
 | --- | --- | --- |
-| [Hierarchical scheduling](Hierarchical%20scheduling/_0-overview.md) | Scheduling refinement | Propagate root-job identity (`FLOODGATE_ROOT_TS`, `FLOODGATE_ROOT_ID`) across build trees for oldest-ancestor-first slot ordering. |
+| [Dynamic concurrency redesign](Dynamic%20concurrency%20redesign/_0-overview.md) | Refactor / consolidation | Replace two-role static backfill scheduling with a headroom-driven dynamic concurrency pool, bounded fast lane, single-pass shim classifier, Linux cgroup v2 telemetry, and 3-tier verification. |
 
 ## Boundaries & cross-plan order
 
-- **Hierarchical scheduling scope:** owns root-job arrival stamping and oldest-ancestor queue tie-breaking on top of the existing provenance fields (`src/protocol.rs`, `src/core/scheduler.rs`, `src/client.rs`).
-- **No build-history duplication:** per-project build and test performance histories stay in each project's own records; `floodgate` records only the minimal live overlap stats (`wait_ms`, `duration_ms`, advisory local-subtree CPU/RSS) needed to detect stalls, deadlocks, and misclassified shims.
+- **Dynamic concurrency redesign scope:** owns the headroom-driven dynamic concurrency pool, fast lane, single-pass shim classifier, Linux cgroup v2 telemetry, service modules, and 3-tier verification across `src/`, `config/defaults.yaml`, `nix/modules/`, `tests/`, and opt-in Linux container tests under `legacyPackages.<linux-system>.tests.*`.
+- **No build-history duplication:** per-project build and test performance histories stay in each project's own records; `floodgate` keeps only bounded in-memory per-`(tool, subcommand)` duration samples (`N = 16`) and live overlap stats (`wait_ms`, `duration_ms`, advisory local-subtree CPU/RSS) needed for queue ETAs, fast-lane admission, and stall detection.
