@@ -1,6 +1,6 @@
 use crate::support::{
-    FakeTelemetry, TestClient, fast_test_policy, start_test_daemon_with_policy, test_paths,
-    wait_for_status,
+    FakeTelemetry, TestClient, fast_test_policy, isolated_floodgate_cmd,
+    start_test_daemon_with_policy, test_paths, wait_for_status,
 };
 use floodgate::core::{
     GateDomainEvent, GateEventPayload, HardwareTopology, JobProvenance, PolicyConfig,
@@ -14,7 +14,7 @@ use floodgate::telemetry::TelemetrySource;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream as StdUnixStream;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
@@ -224,7 +224,6 @@ fn closed_loop_direnv_backlog_subscribe_pause_reprioritize_cancel_and_audit() {
     policy.events.queue_depth_threshold = 5;
     let (paths, handle) =
         start_test_daemon_with_policy(&tmp, telemetry, policy, Duration::from_millis(50));
-    let bin = env!("CARGO_BIN_EXE_floodgate");
 
     // Start an audit subscriber recording `queue.depth_crossed` and every `supervisor.changed`.
     let mut sub_stream = StdUnixStream::connect(&paths.socket_path).unwrap();
@@ -273,8 +272,7 @@ fn closed_loop_direnv_backlog_subscribe_pause_reprioritize_cancel_and_audit() {
     }
 
     // 10th queued job is a real `floodgate run` CLI process that we will cancel cleanly via CLI.
-    let doomed_cli = Command::new(bin)
-        .env_remove("FLOODGATE_ACTIVE")
+    let doomed_cli = isolated_floodgate_cmd(tmp.path())
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -317,7 +315,7 @@ fn closed_loop_direnv_backlog_subscribe_pause_reprioritize_cancel_and_audit() {
     assert_eq!(depth_ev.kind(), "queue.depth_crossed");
 
     // 2. Pause `batch` via CLI with TTL and reason.
-    let pause_out = Command::new(bin)
+    let pause_out = isolated_floodgate_cmd(tmp.path())
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -346,7 +344,7 @@ fn closed_loop_direnv_backlog_subscribe_pause_reprioritize_cancel_and_audit() {
         .find(|q| q.command == "cargo test --workspace")
         .unwrap()
         .id;
-    let reprio_out = Command::new(bin)
+    let reprio_out = isolated_floodgate_cmd(tmp.path())
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -377,7 +375,7 @@ fn closed_loop_direnv_backlog_subscribe_pause_reprioritize_cancel_and_audit() {
         .find(|q| q.command.contains("SHOULD_NOT_RUN"))
         .unwrap()
         .id;
-    let cancel_out = Command::new(bin)
+    let cancel_out = isolated_floodgate_cmd(tmp.path())
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -465,14 +463,13 @@ fn set_override_rejects_caps_above_pressured_and_critical_safety_limits() {
         fast_test_policy(2),
         Duration::from_millis(25),
     );
-    let bin = env!("CARGO_BIN_EXE_floodgate");
 
     telemetry.set_thermal(floodgate::core::ThermalState::Serious);
     wait_for_status(&handle, &paths, |s| {
         s.pressure.state == floodgate::core::PressureState::Pressured
     });
 
-    let err_pressured = Command::new(bin)
+    let err_pressured = isolated_floodgate_cmd(tmp.path())
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -498,7 +495,7 @@ fn set_override_rejects_caps_above_pressured_and_critical_safety_limits() {
         s.pressure.state == floodgate::core::PressureState::Critical
     });
 
-    let err_critical = Command::new(bin)
+    let err_critical = isolated_floodgate_cmd(tmp.path())
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),

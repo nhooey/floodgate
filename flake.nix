@@ -116,6 +116,21 @@
             inherit floodgate idle-maintenance;
             default = floodgate;
           };
+
+          legacyPackages = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            tests = {
+              floodgate-service = pkgs.testers.runNixOSTest (
+                import ./nix/tests/floodgate-service.nix {
+                  inherit self floodgate;
+                }
+              );
+              idle-maintenance-service = pkgs.testers.runNixOSTest (
+                import ./nix/tests/idle-maintenance-service.nix {
+                  inherit self floodgate idle-maintenance;
+                }
+              );
+            };
+          };
         };
     };
 }

@@ -1,12 +1,12 @@
 use crate::support::{
-    FakeTelemetry, TestClient, fast_test_policy, start_test_daemon_with_policy, test_paths,
-    wait_for_status,
+    FakeTelemetry, TestClient, fast_test_policy, isolated_floodgate_cmd,
+    start_test_daemon_with_policy, test_paths, wait_for_status,
 };
 use floodgate::core::GateEventPayload;
 use floodgate::protocol::{ClientRequest, ServerMessage};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -20,11 +20,8 @@ fn subscribe_cli_once_jsonl_filters_slot_released_wait_and_duration() {
     policy.concurrency.fast_lane_max_slots = 0;
     let (paths, handle) =
         start_test_daemon_with_policy(&tmp, telemetry, policy, Duration::from_millis(50));
-    let bin = env!("CARGO_BIN_EXE_floodgate");
-
     let query = r#"kind == "slot.released" && exit_code == 0 && duration < duration("500ms") && wait > duration("100ms")"#;
-    let subscriber = Command::new(bin)
-        .env_remove("FLOODGATE_ACTIVE")
+    let subscriber = isolated_floodgate_cmd(tmp.path())
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -50,8 +47,7 @@ fn subscribe_cli_once_jsonl_filters_slot_released_wait_and_duration() {
     assert_eq!(snap.subscribers[0].lagged_events, 0);
 
     // 1. Non-matching command: runs immediately (`wait == 0ms`, fails `wait > 100ms`).
-    let fast_no_wait = Command::new(bin)
-        .env_remove("FLOODGATE_ACTIVE")
+    let fast_no_wait = isolated_floodgate_cmd(tmp.path())
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -77,9 +73,9 @@ fn subscribe_cli_once_jsonl_filters_slot_released_wait_and_duration() {
     let socket_fail = paths.socket_path.clone();
     let status_fail = paths.status_file.clone();
     let fifo_fail = paths.jobserver_fifo.clone();
+    let tmp_root_fail = tmp.path().to_path_buf();
     let queued_fail_thread = thread::spawn(move || {
-        Command::new(bin)
-            .env_remove("FLOODGATE_ACTIVE")
+        isolated_floodgate_cmd(&tmp_root_fail)
             .args([
                 "--socket",
                 socket_fail.to_str().unwrap(),
@@ -112,9 +108,9 @@ fn subscribe_cli_once_jsonl_filters_slot_released_wait_and_duration() {
     let socket_clone = paths.socket_path.clone();
     let status_clone = paths.status_file.clone();
     let fifo_clone = paths.jobserver_fifo.clone();
+    let tmp_root_ok = tmp.path().to_path_buf();
     let queued_thread = thread::spawn(move || {
-        Command::new(bin)
-            .env_remove("FLOODGATE_ACTIVE")
+        isolated_floodgate_cmd(&tmp_root_ok)
             .args([
                 "--socket",
                 socket_clone.to_str().unwrap(),
@@ -187,15 +183,12 @@ fn subscribe_cli_rejects_unknown_identifiers_and_non_boolean_expressions() {
         fast_test_policy(2),
         Duration::from_millis(50),
     );
-    let bin = env!("CARGO_BIN_EXE_floodgate");
-
     for (expr, expected_err) in [
         (r#"elapsd > duration("1s")"#, "elapsd"),
         (r#""hello""#, "bool"),
         ("1 + 2", "bool"),
     ] {
-        let out = Command::new(bin)
-            .env_remove("FLOODGATE_ACTIVE")
+        let out = isolated_floodgate_cmd(tmp.path())
             .args([
                 "--socket",
                 paths.socket_path.to_str().unwrap(),

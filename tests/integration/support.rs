@@ -272,14 +272,38 @@ pub fn wait_for_status(
     }
 }
 
-/// Build a `Command` targeting the compiled `floodgate` binary with live shim gate variables
-/// stripped so integration tests remain hermetic even when `cargo test` runs under a host shim.
-pub fn floodgate_cmd() -> std::process::Command {
-    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_floodgate"));
+/// Strip host `FLOODGATE*` and XDG path env vars so subprocess tests never inherit live host
+/// daemon state, runtime sockets, or user configuration.
+fn strip_host_env(cmd: &mut std::process::Command) {
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("FLOODGATE") {
             cmd.env_remove(key);
         }
     }
+    cmd.env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("XDG_RUNTIME_DIR");
+}
+
+/// Build a hermetic `Command` for any executable (such as a multi-call shim symlink) with host
+/// `FLOODGATE*` variables stripped and `HOME` / `XDG_CONFIG_HOME` / `XDG_STATE_HOME` /
+/// `XDG_RUNTIME_DIR` pointed inside `root` so host user configs under `~/.config/floodgate` are
+/// never read.
+pub fn isolated_program_cmd(
+    program: impl AsRef<std::ffi::OsStr>,
+    root: &Path,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new(program);
+    strip_host_env(&mut cmd);
+    cmd.env("HOME", root.join(".isolated-home"))
+        .env("XDG_CONFIG_HOME", root.join(".isolated-xdg/config"))
+        .env("XDG_STATE_HOME", root.join(".isolated-xdg/state"))
+        .env("XDG_RUNTIME_DIR", root.join(".isolated-xdg/runtime"));
     cmd
+}
+
+/// Build a hermetic `floodgate` `Command` with isolated `HOME` and `XDG_*` directories inside
+/// `root`.
+pub fn isolated_floodgate_cmd(root: &Path) -> std::process::Command {
+    isolated_program_cmd(env!("CARGO_BIN_EXE_floodgate"), root)
 }

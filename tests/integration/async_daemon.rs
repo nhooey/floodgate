@@ -1,6 +1,6 @@
 use crate::support::{
-    FakeTelemetry, TestClient, fast_test_policy, floodgate_cmd, start_test_daemon, test_paths,
-    wait_for_status,
+    FakeTelemetry, TestClient, fast_test_policy, isolated_floodgate_cmd, start_test_daemon,
+    test_paths, wait_for_status,
 };
 use floodgate::core::{
     AdmissionHoldReason, HardwareTopology, JobProvenance, MemoryPressure, PolicyConfig,
@@ -17,7 +17,7 @@ use nix::unistd::Pid;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream as StdUnixStream;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -550,9 +550,7 @@ fn concurrent_64_clients_and_oversized_frame_isolation() {
 
     // Spawn a real `floodgate run` child, wait for it to join the queue, SIGKILL it, and verify
     // the daemon cleans up its entry cleanly.
-    let bin = env!("CARGO_BIN_EXE_floodgate");
-    let mut doomed_waiter = Command::new(bin)
-        .env_remove("FLOODGATE_ACTIVE")
+    let mut doomed_waiter = isolated_floodgate_cmd(tmp.path())
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -582,8 +580,7 @@ fn concurrent_64_clients_and_oversized_frame_isolation() {
     assert_eq!(snap_done.heavy_slots.active, 0);
 
     // Also verify SIGKILL on an active holder releases the slot immediately.
-    let mut doomed_holder = Command::new(bin)
-        .env_remove("FLOODGATE_ACTIVE")
+    let mut doomed_holder = isolated_floodgate_cmd(tmp.path())
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -622,7 +619,7 @@ fn sigterm_shutdown_exits_cleanly_within_200ms_and_removes_socket_and_slot_fifos
     let empty_cfg = tmp.path().join("empty-cfg");
     fs::create_dir_all(&empty_cfg).unwrap();
 
-    let mut daemon = floodgate_cmd()
+    let mut daemon = isolated_floodgate_cmd(tmp.path())
         .env("XDG_CONFIG_HOME", &empty_cfg)
         .env("FLOODGATE__SAMPLING__WARMUP", "0s")
         .env("FLOODGATE__CONCURRENCY__LAUNCH_COOLDOWN", "0s")

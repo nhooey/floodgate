@@ -11,6 +11,7 @@ cli-plugins.lib.mkCraneChecks {
   extraFilesets = [
     ../config
     ../tests/fixtures
+    ../tests/snapshots
   ];
   extraEnv = lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
     LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";

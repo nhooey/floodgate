@@ -1,0 +1,22 @@
+---
+source: tests/sim/snapshots.rs
+expression: degraded_json
+---
+{
+  "state": "degraded",
+  "exit_code": 1,
+  "reachable": true,
+  "fresh": true,
+  "daemon_pid": 4242,
+  "status_age_ms": 500,
+  "max_status_age_ms": null,
+  "pressure_state": "pressured",
+  "hold_reason": "memory pressure warning",
+  "active_slots": 1,
+  "slot_limit": 0,
+  "queued": 1,
+  "oldest_wait_ms": 8000,
+  "reasons": [
+    "admission hold: memory pressure warning"
+  ]
+}

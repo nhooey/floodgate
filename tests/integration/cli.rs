@@ -1,6 +1,6 @@
 use crate::support::{
-    FakeTelemetry, fast_test_policy, floodgate_cmd, start_test_daemon_with_policy, test_paths,
-    wait_for_status,
+    FakeTelemetry, fast_test_policy, isolated_floodgate_cmd, start_test_daemon_with_policy,
+    test_paths, wait_for_status,
 };
 use floodgate::client::{DaemonStatusRead, format_status, read_status};
 use floodgate::core::{QosTier, ThermalState};
@@ -30,7 +30,7 @@ fn cli_fallback_when_daemon_stopped_and_offline_status() {
     let json_text = format_status(&read, true).unwrap();
     assert!(json_text.contains("\"online\": false"));
 
-    let output = floodgate_cmd()
+    let output = isolated_floodgate_cmd(tmp.path())
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
@@ -64,7 +64,7 @@ fn cli_config_show_defaults_provenance_and_check() {
     fs::create_dir_all(&empty_xdg).unwrap();
 
     // 1. config show --defaults emits tracked config/defaults.yaml byte-for-byte.
-    let defaults_out = floodgate_cmd()
+    let defaults_out = isolated_floodgate_cmd(tmp.path())
         .env("XDG_CONFIG_HOME", &empty_xdg)
         .args(["config", "show", "--defaults"])
         .output()
@@ -81,7 +81,7 @@ fn cli_config_show_defaults_provenance_and_check() {
     assert_eq!(parsed_default, floodgate::config::Config::default());
 
     // 2. config check & config show succeed with no user config file, annotating `# defaults`.
-    let no_user_check = floodgate_cmd()
+    let no_user_check = isolated_floodgate_cmd(tmp.path())
         .env("XDG_CONFIG_HOME", &empty_xdg)
         .args(["config", "check"])
         .output()
@@ -96,7 +96,7 @@ fn cli_config_show_defaults_provenance_and_check() {
         "config ok"
     );
 
-    let no_user_show = floodgate_cmd()
+    let no_user_show = isolated_floodgate_cmd(tmp.path())
         .env("XDG_CONFIG_HOME", &empty_xdg)
         .args(["config", "show"])
         .output()
@@ -118,7 +118,7 @@ fn cli_config_show_defaults_provenance_and_check() {
 
     // 3. config check --config <valid> succeeds.
     let valid_path = fixtures.join("valid.yaml");
-    let check_ok = floodgate_cmd()
+    let check_ok = isolated_floodgate_cmd(tmp.path())
         .args(["config", "check", "--config", valid_path.to_str().unwrap()])
         .output()
         .expect("run config check on valid file");
@@ -134,7 +134,7 @@ fn cli_config_show_defaults_provenance_and_check() {
 
     // 4. config check --config <invalid> rejects unknown keys.
     let invalid_path = fixtures.join("invalid-unknown-section.yaml");
-    let check_err = floodgate_cmd()
+    let check_err = isolated_floodgate_cmd(tmp.path())
         .args([
             "config",
             "check",
@@ -146,7 +146,7 @@ fn cli_config_show_defaults_provenance_and_check() {
     assert!(!check_err.status.success());
 
     // 5. config show --config <valid> merges sparse file + FLOODGATE__* env with provenance.
-    let show_out = floodgate_cmd()
+    let show_out = isolated_floodgate_cmd(tmp.path())
         .args(["config", "show", "--config", valid_path.to_str().unwrap()])
         .env("FLOODGATE__SAMPLING__TICK", "3s")
         .env("FLOODGATE__STARVATION__MAX_WAIT", "12m")
@@ -189,7 +189,7 @@ fn cli_config_show_defaults_provenance_and_check() {
         xdg_app_dir.join("config.yaml"),
     )
     .unwrap();
-    let xdg_show = floodgate_cmd()
+    let xdg_show = isolated_floodgate_cmd(tmp.path())
         .args(["config", "show"])
         .env("XDG_CONFIG_HOME", &xdg_dir)
         .output()
@@ -231,7 +231,7 @@ fn xdg_runtime_path_precedence_respects_floodgate_runtime_dir_xdg_runtime_and_st
     };
 
     // 1. Lowest precedence: XDG_STATE_HOME when FLOODGATE_RUNTIME_DIR and XDG_RUNTIME_DIR are unset.
-    let mut d_state = floodgate_cmd()
+    let mut d_state = isolated_floodgate_cmd(tmp.path())
         .env("XDG_CONFIG_HOME", &empty_cfg)
         .env("XDG_STATE_HOME", &xdg_state)
         .env_remove("XDG_RUNTIME_DIR")
@@ -242,7 +242,7 @@ fn xdg_runtime_path_precedence_respects_floodgate_runtime_dir_xdg_runtime_and_st
         .expect("spawn daemon with XDG_STATE_HOME");
     let state_status = xdg_state.join("floodgate/status.json");
     wait_file(&state_status);
-    let st_out = floodgate_cmd()
+    let st_out = isolated_floodgate_cmd(tmp.path())
         .env("XDG_CONFIG_HOME", &empty_cfg)
         .env("XDG_STATE_HOME", &xdg_state)
         .env_remove("XDG_RUNTIME_DIR")
@@ -263,7 +263,7 @@ fn xdg_runtime_path_precedence_respects_floodgate_runtime_dir_xdg_runtime_and_st
     let _ = d_state.wait();
 
     // 2. Middle precedence: XDG_RUNTIME_DIR overrides XDG_STATE_HOME for socket & FIFO.
-    let mut d_xdg_rt = floodgate_cmd()
+    let mut d_xdg_rt = isolated_floodgate_cmd(tmp.path())
         .env("XDG_CONFIG_HOME", &empty_cfg)
         .env("XDG_STATE_HOME", &xdg_state)
         .env("XDG_RUNTIME_DIR", &xdg_runtime)
@@ -274,7 +274,7 @@ fn xdg_runtime_path_precedence_respects_floodgate_runtime_dir_xdg_runtime_and_st
         .expect("spawn daemon with XDG_RUNTIME_DIR");
     wait_file(&xdg_runtime.join("floodgate/daemon.sock"));
     wait_file(&state_status);
-    let rt_out = floodgate_cmd()
+    let rt_out = isolated_floodgate_cmd(tmp.path())
         .env("XDG_CONFIG_HOME", &empty_cfg)
         .env("XDG_STATE_HOME", &xdg_state)
         .env("XDG_RUNTIME_DIR", &xdg_runtime)
@@ -302,7 +302,7 @@ fn xdg_runtime_path_precedence_respects_floodgate_runtime_dir_xdg_runtime_and_st
     let _ = d_xdg_rt.wait();
 
     // 3. Highest precedence: FLOODGATE_RUNTIME_DIR overrides both XDG_RUNTIME_DIR and XDG_STATE_HOME.
-    let mut d_fg_rt = floodgate_cmd()
+    let mut d_fg_rt = isolated_floodgate_cmd(tmp.path())
         .env("XDG_CONFIG_HOME", &empty_cfg)
         .env("XDG_STATE_HOME", &xdg_state)
         .env("XDG_RUNTIME_DIR", &xdg_runtime)
@@ -313,7 +313,7 @@ fn xdg_runtime_path_precedence_respects_floodgate_runtime_dir_xdg_runtime_and_st
         .spawn()
         .expect("spawn daemon with FLOODGATE_RUNTIME_DIR");
     wait_file(&fg_runtime.join("status.json"));
-    let fg_out = floodgate_cmd()
+    let fg_out = isolated_floodgate_cmd(tmp.path())
         .env("XDG_CONFIG_HOME", &empty_cfg)
         .env("XDG_STATE_HOME", &xdg_state)
         .env("XDG_RUNTIME_DIR", &xdg_runtime)
@@ -357,7 +357,7 @@ fn custom_runtime_dir_env_wires_status_and_creates_0700_dir() {
     let mode = fs::metadata(&rt_dir).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o700, "runtime_dir should be 0700");
 
-    let out = floodgate_cmd()
+    let out = isolated_floodgate_cmd(tmp.path())
         .env("XDG_CONFIG_HOME", tmp.path().join("empty-cfg"))
         .env("FLOODGATE_RUNTIME_DIR", &rt_dir)
         .args(["status", "--json"])
@@ -425,7 +425,7 @@ fn taskpolicy_background_eperm_falls_back_gracefully() {
     fs::set_permissions(&mock_tp_deny_all, fs::Permissions::from_mode(0o755)).unwrap();
 
     // Under Normal pressure (`QosTier::Default`), taskpolicy is not invoked at all (no warnings).
-    let out_normal = floodgate_cmd()
+    let out_normal = isolated_floodgate_cmd(tmp.path())
         .env("XDG_CONFIG_HOME", tmp.path().join("empty-cfg"))
         .env("FLOODGATE_TASKPOLICY_BIN", &mock_tp_deny_all)
         .args([
@@ -465,7 +465,7 @@ fn taskpolicy_background_eperm_falls_back_gracefully() {
     .unwrap();
     fs::set_permissions(&mock_tp_utility, fs::Permissions::from_mode(0o755)).unwrap();
 
-    let out = floodgate_cmd()
+    let out = isolated_floodgate_cmd(tmp.path())
         .env("XDG_CONFIG_HOME", tmp.path().join("empty-cfg"))
         .env("FLOODGATE_TASKPOLICY_BIN", &mock_tp_utility)
         .args([
@@ -491,7 +491,7 @@ fn taskpolicy_background_eperm_falls_back_gracefully() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let out_direct = floodgate_cmd()
+    let out_direct = isolated_floodgate_cmd(tmp.path())
         .env("XDG_CONFIG_HOME", tmp.path().join("empty-cfg"))
         .env("FLOODGATE_TASKPOLICY_BIN", &mock_tp_deny_all)
         .args([
@@ -547,7 +547,7 @@ fn shim_dry_run_emits_structured_decision_without_spawning_tool() {
     let path_env = std::env::join_paths([&fake_bin_dir]).unwrap();
 
     // 1. Human output for `nix --log-format bar --max-jobs 4 build .#pkg`.
-    let human_out = floodgate_cmd()
+    let human_out = isolated_floodgate_cmd(tmp.path())
         .env("XDG_CONFIG_HOME", &empty_xdg)
         .env("PATH", &path_env)
         .env_remove("FLOODGATE_ACTIVE")
@@ -581,7 +581,7 @@ fn shim_dry_run_emits_structured_decision_without_spawning_tool() {
     assert!(!sentinel.exists(), "nix binary must not be spawned");
 
     // 2. JSON output for `nix build .#pkg`.
-    let nix_json_out = floodgate_cmd()
+    let nix_json_out = isolated_floodgate_cmd(tmp.path())
         .env("XDG_CONFIG_HOME", &empty_xdg)
         .env("PATH", &path_env)
         .env_remove("FLOODGATE_ACTIVE")
@@ -604,7 +604,7 @@ fn shim_dry_run_emits_structured_decision_without_spawning_tool() {
     assert!(!sentinel.exists(), "nix binary must not be spawned");
 
     // 3. JSON output for fast-lane `cargo +nightly -p foo check`.
-    let cargo_json_out = floodgate_cmd()
+    let cargo_json_out = isolated_floodgate_cmd(tmp.path())
         .env("XDG_CONFIG_HOME", &empty_xdg)
         .env("PATH", &path_env)
         .env_remove("FLOODGATE_ACTIVE")
@@ -637,7 +637,7 @@ fn shim_dry_run_emits_structured_decision_without_spawning_tool() {
     assert!(!sentinel.exists(), "cargo binary must not be spawned");
 
     // 4. JSON output for multi-word passthrough `nix flake metadata`.
-    let meta_out = floodgate_cmd()
+    let meta_out = isolated_floodgate_cmd(tmp.path())
         .env("XDG_CONFIG_HOME", &empty_xdg)
         .env("PATH", &path_env)
         .env_remove("FLOODGATE_ACTIVE")
@@ -662,7 +662,7 @@ fn shim_dry_run_emits_structured_decision_without_spawning_tool() {
     assert!(!sentinel.exists(), "nix binary must not be spawned");
 
     // 5. `--json` without `--dry-run` is rejected by CLI parsing.
-    let bad_args = floodgate_cmd()
+    let bad_args = isolated_floodgate_cmd(tmp.path())
         .env("XDG_CONFIG_HOME", &empty_xdg)
         .args(["shim", "nix", "--json", "--", "build", ".#pkg"])
         .output()
@@ -776,7 +776,7 @@ fn health_exit_codes_staleness_and_markdown_status_cli() {
     // 1. Unreachable (exit 2) across plain, --json, and --markdown.
     let missing_paths = test_paths(&tmp.path().join("missing"));
     for extra in [&[][..], &["--json"][..], &["--markdown"][..]] {
-        let mut cmd = floodgate_cmd();
+        let mut cmd = isolated_floodgate_cmd(tmp.path());
         cmd.env("XDG_CONFIG_HOME", &empty_cfg).args([
             "--socket",
             missing_paths.socket_path.to_str().unwrap(),
@@ -807,7 +807,7 @@ fn health_exit_codes_staleness_and_markdown_status_cli() {
     );
     wait_for_status(&handle, &paths, |_| true);
 
-    let health_ok = floodgate_cmd()
+    let health_ok = isolated_floodgate_cmd(tmp.path())
         .env("XDG_CONFIG_HOME", &empty_cfg)
         .args([
             "--socket",
@@ -829,7 +829,7 @@ fn health_exit_codes_staleness_and_markdown_status_cli() {
     let ok_json: serde_json::Value = serde_json::from_slice(&health_ok.stdout).unwrap();
     assert_eq!(ok_json["state"], "healthy");
 
-    let status_md = floodgate_cmd()
+    let status_md = isolated_floodgate_cmd(tmp.path())
         .env("XDG_CONFIG_HOME", &empty_cfg)
         .args([
             "--socket",
@@ -850,7 +850,7 @@ fn health_exit_codes_staleness_and_markdown_status_cli() {
     tel.set_pressure(floodgate::core::MemoryPressure::Critical);
     wait_for_status(&handle, &paths, |s| s.heavy_slots.hold_reason.is_some());
 
-    let health_deg = floodgate_cmd()
+    let health_deg = isolated_floodgate_cmd(tmp.path())
         .env("XDG_CONFIG_HOME", &empty_cfg)
         .args([
             "--socket",
@@ -884,7 +884,7 @@ fn health_exit_codes_staleness_and_markdown_status_cli() {
         "expected DaemonStatusRead::Stale"
     );
 
-    let health_stale = floodgate_cmd()
+    let health_stale = isolated_floodgate_cmd(tmp.path())
         .env("XDG_CONFIG_HOME", &empty_cfg)
         .args([
             "--socket",

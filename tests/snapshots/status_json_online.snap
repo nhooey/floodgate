@@ -1,0 +1,182 @@
+---
+source: tests/sim/snapshots.rs
+expression: rendered
+---
+{
+  "online": true,
+  "stale": false,
+  "status": {
+    "admission_blocked_reason": null,
+    "daemon_pid": 4242,
+    "fast_lane": {
+      "active": 1,
+      "holders": [
+        {
+          "acquired_at_ms": 118000,
+          "child_pid": 5302,
+          "command": "cargo check --all-targets",
+          "health": {
+            "cpu_pct": 22.0,
+            "peak_rss_bytes": 134217728,
+            "process_count": 2,
+            "rss_bytes": 134217728,
+            "same_repo_waiters": 0,
+            "stall_state": {
+              "state": "active"
+            },
+            "wait_ms": 0,
+            "worker_visibility": "local_subtree"
+          },
+          "id": 9,
+          "pid": 5301,
+          "priority_class": "normal",
+          "provenance": {
+            "cwd": "/work/gamma",
+            "repo_root": "/work/gamma",
+            "subcommand": "check",
+            "tool": "cargo"
+          },
+          "qos": "default",
+          "role": "fast_lane",
+          "task_epoch_ms": 118000
+        }
+      ],
+      "limit": 2
+    },
+    "heavy_slots": {
+      "active": 1,
+      "active_by_repo": {
+        "/work/alpha": 1
+      },
+      "cap_override": null,
+      "cooldown_remaining_ms": 0,
+      "estimated_slot_duration_ms": 45000,
+      "holders": [
+        {
+          "acquired_at_ms": 100000,
+          "child_pid": 5102,
+          "command": "cargo build --release",
+          "fifo_path": "/run/user/1000/floodgate/slot-7.fifo",
+          "health": {
+            "cpu_pct": 74.5,
+            "peak_rss_bytes": 671088640,
+            "process_count": 4,
+            "rss_bytes": 536870912,
+            "same_repo_waiters": 0,
+            "stall_state": {
+              "state": "active"
+            },
+            "wait_ms": 0,
+            "worker_visibility": "local_subtree"
+          },
+          "id": 7,
+          "pid": 5101,
+          "priority_class": "normal",
+          "provenance": {
+            "cwd": "/work/alpha",
+            "initiator": "codex",
+            "repo_root": "/work/alpha",
+            "subcommand": "build",
+            "tool": "cargo"
+          },
+          "qos": "default",
+          "role": "primary",
+          "task_epoch_ms": 99000
+        }
+      ],
+      "limit": 2,
+      "queue": [
+        {
+          "blocked_by": "launch_cooldown",
+          "command": "nix flake check",
+          "enqueued_at_ms": 112000,
+          "fast_lane_hint": false,
+          "id": 8,
+          "pid": 5201,
+          "priority_class": "normal",
+          "provenance": {
+            "cwd": "/work/beta",
+            "repo_root": "/work/beta",
+            "subcommand": "flake check",
+            "tool": "nix"
+          },
+          "task_epoch_ms": 112000
+        }
+      ],
+      "queued": 1,
+      "target_limit": 2
+    },
+    "idle": {
+      "active_lease": null,
+      "human_idle": {
+        "duration_ms": 180000,
+        "kind": "idle"
+      },
+      "power_source": "ac"
+    },
+    "jobserver": {
+      "available": 6,
+      "cap_override": null,
+      "in_use": 4,
+      "pool_size": 10,
+      "target": 10
+    },
+    "jobserver_fifo_path": "/run/user/1000/floodgate/jobserver.fifo",
+    "pressure": {
+      "reasons": [],
+      "signals": {
+        "available_memory_pct": 68.0,
+        "cpu_utilization": 0.54,
+        "decompress_mib_per_s": 0.0,
+        "exit_condition": null,
+        "raw_state": "normal",
+        "swap_headroom_gib": 76.0,
+        "swapin_mib_per_s": 0.0,
+        "swapout_mib_per_s": 0.0,
+        "warmed_up": true
+      },
+      "since_ms": 0,
+      "state": "normal"
+    },
+    "recommended_qos": "default",
+    "schema_version": 2,
+    "socket_path": "/run/user/1000/floodgate/daemon.sock",
+    "started_at_ms": 1700000000000,
+    "telemetry": {
+      "active_count": 0,
+      "compressions": 0,
+      "compressor_bytes": 2147483648,
+      "cpu_utilization": 0.54,
+      "decompressions": 0,
+      "free_count": 0,
+      "inactive_count": 0,
+      "internal_bytes": 9663676416,
+      "load_avg_1m": 3.25,
+      "memory_pressure": "normal",
+      "memorystatus_level": 68,
+      "page_size_bytes": 16384,
+      "pageins": 0,
+      "purgeable_bytes": 1073741824,
+      "raw_pressure_level": 1,
+      "speculative_count": 0,
+      "swap_total_bytes": 0,
+      "swap_used_bytes": 0,
+      "swapfile_cnt": 0,
+      "swapfile_limit": 100,
+      "swapfile_size_max": 1073741824,
+      "swapins": 0,
+      "swapouts": 0,
+      "thermal_state": "nominal",
+      "timestamp_ms": 120000,
+      "total_uncompressed_pages_in_compressor": 0,
+      "vm_volume_free_bytes": 188978561024,
+      "wire_count": 0
+    },
+    "topology": {
+      "efficiency_cores": 4,
+      "perf_cores": 8,
+      "total_memory_bytes": 34359738368
+    },
+    "updated_at_ms": 1700000120000
+  }
+}

@@ -1,0 +1,33 @@
+# Standalone daemon configuration for unprivileged cgroup v2 chaos runners.
+# Uses 500ms sampling calibrated in empirical benchmark E6 for rapid CFS and
+# MemoryHigh reclaim detection while keeping the production state machine intact.
+
+schema-version: 1
+
+sampling:
+  tick: 500ms
+  rate-window: 5s
+  warmup: 0s
+
+concurrency:
+  min-slots: 1
+  max-slots: 4
+  launch-cooldown: 3s
+  expand-cpu-max: 60.0
+  shrink-cpu-min: 90.0
+  expand-avail-mem-min: 35.0
+  hold-avail-mem-max: 20.0
+  hold-swapout-mib-per-s: 16.0
+  expand-dwell: 2s
+  shrink-dwell: 2s
+  recovery-dwell: 3s
+
+hysteresis:
+  escalate-after:
+    elevated: 1s
+    pressured: 2s
+    critical: 0s
+  relax-after:
+    elevated: 3s
+    pressured: 4s
+    critical: 3s

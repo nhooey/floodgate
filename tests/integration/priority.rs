@@ -1,8 +1,7 @@
-use crate::support::{FakeTelemetry, TestClient, start_test_daemon};
+use crate::support::{FakeTelemetry, TestClient, isolated_floodgate_cmd, start_test_daemon};
 use floodgate::client::{DaemonStatusRead, read_status};
 use floodgate::core::PriorityClass;
 use floodgate::protocol::ServerMessage;
-use std::process::Command;
 use tempfile::TempDir;
 
 #[test]
@@ -128,10 +127,7 @@ fn cli_env_vars_propagate_priority_class_and_task_epoch() {
     let tmp = TempDir::new().unwrap();
     let tel = FakeTelemetry::nominal();
     let (paths, handle) = start_test_daemon(&tmp, tel, 1);
-    let bin = env!("CARGO_BIN_EXE_floodgate");
-
-    let out = Command::new(bin)
-        .env_remove("FLOODGATE_ACTIVE")
+    let out = isolated_floodgate_cmd(tmp.path())
         .env("FLOODGATE_CLASS", "batch")
         .env("FLOODGATE_TASK_EPOCH", "1700000123456")
         .args([
@@ -165,10 +161,7 @@ fn bulk_alias_queues_below_normal_and_interactive() {
     let mut holder = TestClient::connect_and_acquire(&paths.socket_path, "holder");
     assert!(matches!(holder.next_msg(), ServerMessage::Granted { .. }));
 
-    let bin = env!("CARGO_BIN_EXE_floodgate");
-    let bulk_child = Command::new(bin)
-        .env_remove("FLOODGATE_ACTIVE")
-        .env_remove("FLOODGATE_CLASS")
+    let bulk_child = isolated_floodgate_cmd(tmp.path())
         .args([
             "--socket",
             paths.socket_path.to_str().unwrap(),
