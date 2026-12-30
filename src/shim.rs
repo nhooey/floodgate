@@ -1,6 +1,6 @@
 use crate::client::{
     DaemonStatusRead, ENV_ACTIVE, ENV_CLASS, ENV_TASK_EPOCH, RunOptions, ShimOverrides,
-    exit_code_from_i32, read_status, run_gated_command,
+    exit_code_from_i32, read_status_with_tick, run_gated_command,
 };
 use crate::config::{APP_NAME, Config};
 use crate::core::{
@@ -166,7 +166,7 @@ pub fn resolve_real_binary(
 /// Compute the effective slot count for `${SLOTS}` substitution from daemon status (if online)
 /// or local CPU parallelism minus interactive reserve.
 pub fn compute_effective_slots(paths: &GatePaths, config: &Config) -> usize {
-    if let DaemonStatusRead::Online(snapshot) = read_status(paths) {
+    if let DaemonStatusRead::Online(snapshot) = read_status_with_tick(paths, config.sampling.tick) {
         return snapshot.jobserver.target.max(1);
     }
     let cpus = std::thread::available_parallelism()

@@ -39,9 +39,19 @@
       };
 
       nixosStubModule = {
-        options.systemd = {
-          services = mkAttrsOption;
-          timers = mkAttrsOption;
+        options = {
+          environment = {
+            systemPackages = lib.mkOption {
+              type = lib.types.listOf lib.types.anything;
+              default = [ ];
+            };
+            variables = mkAttrsOption;
+          };
+          systemd = {
+            services = mkAttrsOption;
+            timers = mkAttrsOption;
+            globalEnvironment = mkAttrsOption;
+          };
         };
       };
 
@@ -92,6 +102,46 @@
 
         nix-modules-eval =
           let
+            sampleSettings = {
+              sampling = {
+                tick = "2s";
+                rate-window = "15s";
+                warmup = "5s";
+              };
+              memory.swapin-mib-per-s.elevated = {
+                enter = 6;
+                exit = 2;
+              };
+              shims.nix = {
+                subcommands = [
+                  "build"
+                  "develop"
+                  [
+                    "flake"
+                    "check"
+                  ]
+                ];
+                passthrough-flags = [ "--dry-run" ];
+                passthrough-subcommands = [
+                  "eval"
+                  "fmt"
+                  [
+                    "develop"
+                    "--command"
+                  ]
+                ];
+                class-rules = [
+                  {
+                    class = "bulk";
+                    args-contain = [
+                      "/.direnv/"
+                      ".direnv/"
+                    ];
+                  }
+                ];
+              };
+            };
+
             darwinEval = evalModuleWith {
               stub = darwinStubModule;
               module = self.darwinModules.default;
@@ -99,50 +149,48 @@
                 services.floodgate = {
                   enable = true;
                   package = floodgate;
-                  settings = {
-                    sampling = {
-                      tick = "2s";
-                      rate-window = "15s";
-                      warmup = "5s";
-                    };
-                    memory.swapin-mib-per-s.elevated = {
-                      enter = 6;
-                      exit = 2;
-                    };
-                    shims.nix = {
-                      subcommands = [
-                        "build"
-                        "develop"
-                        [
-                          "flake"
-                          "check"
-                        ]
-                      ];
-                      passthrough-flags = [ "--dry-run" ];
-                      passthrough-subcommands = [
-                        "eval"
-                        "fmt"
-                        [
-                          "develop"
-                          "--command"
-                        ]
-                      ];
-                      class-rules = [
-                        {
-                          class = "bulk";
-                          args-contain = [
-                            "/.direnv/"
-                            ".direnv/"
-                          ];
-                        }
-                      ];
-                    };
+                  settings = sampleSettings;
+                };
+              };
+            };
+
+            nixosEval = evalModuleWith {
+              stub = nixosStubModule;
+              module = self.nixosModules.default;
+              config = {
+                services.floodgate = {
+                  enable = true;
+                  package = floodgate;
+                  # Explicit null runtime-dir must still default to /run/floodgate (avoiding EROFS).
+                  settings = sampleSettings // {
+                    runtime-dir = null;
                   };
                 };
               };
             };
 
-            homeEval = evalModuleWith {
+            nixosCustomPathsEval = evalModuleWith {
+              stub = nixosStubModule;
+              module = self.nixosModules.default;
+              config = {
+                services.floodgate = {
+                  enable = true;
+                  package = floodgate;
+                  socketPath = "/var/run/fg-custom/daemon.sock";
+                  statusFile = "/var/lib/fg-custom/status.json";
+                  jobserverFifo = "/var/run/fg-custom/jobserver.fifo";
+                  settings = sampleSettings // {
+                    runtime-dir = "/var/run/fg-custom";
+                  };
+                };
+              };
+            };
+
+            hmDarwinEval = evalModuleWith {
+              modulePkgs = pkgsForHostPlatform {
+                isDarwin = true;
+                isLinux = false;
+              };
               stub = mkHomeStubModule "/Users/test";
               module = self.homeManagerModules.default;
               config = {
@@ -154,18 +202,79 @@
               };
             };
 
+            hmLinuxEval = evalModuleWith {
+              modulePkgs = pkgsForHostPlatform {
+                isDarwin = false;
+                isLinux = true;
+              };
+              stub = mkHomeStubModule "/home/test";
+              module = self.homeManagerModules.default;
+              config = {
+                services.floodgate = {
+                  enable = true;
+                  package = floodgate;
+                  settings = sampleSettings;
+                };
+              };
+            };
+
+            extractConfigFromExecStart =
+              execStart:
+              let
+                parts = lib.splitString " " execStart;
+                idx = lib.lists.findFirstIndex (a: a == "--config") null parts;
+              in
+              builtins.elemAt parts (idx + 1);
+
             darwinSvc = darwinEval.config.launchd.user.agents.floodgate.serviceConfig;
-            homeSvc = homeEval.config.launchd.agents.floodgate.config;
+            nixosSvc = nixosEval.config.systemd.services.floodgate.serviceConfig;
+            nixosCustomSvc = nixosCustomPathsEval.config.systemd.services.floodgate.serviceConfig;
+            hmDarwinSvc = hmDarwinEval.config.launchd.agents.floodgate.config;
+            hmLinuxSvc = hmLinuxEval.config.systemd.user.services.floodgate.Service;
             darwinConfigPath = builtins.elemAt darwinSvc.ProgramArguments 3;
-            homeConfigPath = builtins.elemAt homeSvc.ProgramArguments 3;
+            nixosConfigPath = extractConfigFromExecStart nixosSvc.ExecStart;
+            nixosCustomConfigPath = extractConfigFromExecStart nixosCustomSvc.ExecStart;
+            hmDarwinConfigPath = builtins.elemAt hmDarwinSvc.ProgramArguments 3;
+            hmLinuxConfigPath = extractConfigFromExecStart hmLinuxSvc.ExecStart;
           in
           assert darwinSvc.StandardOutPath == "~/Library/Logs/floodgate.log";
-          assert homeSvc.StandardOutPath == "/Users/test/Library/Logs/floodgate.log";
+          assert hmDarwinSvc.StandardOutPath == "/Users/test/Library/Logs/floodgate.log";
           assert builtins.elemAt darwinSvc.ProgramArguments 2 == "--config";
-          assert builtins.elemAt homeSvc.ProgramArguments 2 == "--config";
+          assert builtins.elemAt hmDarwinSvc.ProgramArguments 2 == "--config";
+          assert nixosSvc.Type == "notify";
+          assert nixosSvc.WatchdogSec == "30s";
+          assert nixosSvc.Restart == "on-failure";
+          assert nixosSvc.RuntimeDirectory == "floodgate";
+          assert nixosSvc.RuntimeDirectoryMode == "0700";
+          assert nixosSvc.UMask == "0077";
+          assert nixosEval.config.environment.systemPackages == [ floodgate ];
+          assert nixosEval.config.environment.variables.FLOODGATE_RUNTIME_DIR == "/run/floodgate";
+          assert nixosEval.config.systemd.globalEnvironment.FLOODGATE_RUNTIME_DIR == "/run/floodgate";
+          assert builtins.elem "FLOODGATE_RUNTIME_DIR=/run/floodgate" nixosSvc.Environment;
+          assert !(nixosSvc ? ReadWritePaths);
+          assert
+            nixosCustomPathsEval.config.environment.variables.FLOODGATE_RUNTIME_DIR == "/var/run/fg-custom";
+          assert
+            nixosCustomPathsEval.config.systemd.globalEnvironment.FLOODGATE_SOCKET
+            == "/var/run/fg-custom/daemon.sock";
+          assert
+            nixosCustomPathsEval.config.environment.variables.FLOODGATE_STATUS_FILE
+            == "/var/lib/fg-custom/status.json";
+          assert
+            nixosCustomPathsEval.config.environment.variables.FLOODGATE_JOBSERVER_FIFO
+            == "/var/run/fg-custom/jobserver.fifo";
+          assert builtins.elem "/var/run/fg-custom" nixosCustomSvc.ReadWritePaths;
+          assert builtins.elem "/var/lib/fg-custom" nixosCustomSvc.ReadWritePaths;
+          assert hmLinuxSvc.Type == "notify";
+          assert hmLinuxSvc.WatchdogSec == "30s";
+          assert hmLinuxSvc.Restart == "on-failure";
+          assert hmLinuxSvc.UMask == "0077";
           pkgs.runCommand "floodgate-nix-modules-check" { } ''
             ${lib.getExe floodgate} config check --config ${darwinConfigPath}
-            ${lib.getExe floodgate} config check --config ${homeConfigPath}
+            ${lib.getExe floodgate} config check --config ${nixosConfigPath}
+            ${lib.getExe floodgate} config check --config ${nixosCustomConfigPath}
+            ${lib.getExe floodgate} config check --config ${hmDarwinConfigPath}
+            ${lib.getExe floodgate} config check --config ${hmLinuxConfigPath}
             touch $out
           '';
 

@@ -74,6 +74,7 @@
           idle-maintenance = import ./nix/modules/darwin-idle-maintenance.nix self;
         };
         nixosModules = {
+          default = import ./nix/modules/nixos.nix self;
           idle-maintenance = import ./nix/modules/nixos-idle-maintenance.nix self;
         };
         homeManagerModules = {

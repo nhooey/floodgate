@@ -6,7 +6,9 @@ use crate::epoch::{
     resolve_task_epoch_from_ancestors,
 };
 pub use crate::format::{
-    DaemonStatusRead, format_domain_event, format_queued_notice, format_status,
+    DaemonStatusRead, HealthReport, HealthState, MIN_STATUS_STALE_MS, OutputFormat,
+    classify_status_freshness, evaluate_health, format_domain_event, format_health,
+    format_queued_notice, format_status, format_status_with_mode, status_stale_threshold_ms,
 };
 use crate::paths::{GatePaths, resolve_repo_root};
 use crate::protocol::{ClientRequest, ServerMessage, StatusSnapshot};
@@ -999,8 +1001,55 @@ pub fn send_cancel_queued(
     }
 }
 
-/// Read the daemon's status snapshot and verify the recorded PID is still alive.
+/// Send a bounded `Ping` control request over the Unix socket and return the daemon PID on `Pong`.
+pub fn send_ping(socket_path: &Path) -> io::Result<u32> {
+    let timeout = Some(Duration::from_secs(2));
+    let mut stream = UnixStream::connect(socket_path)?;
+    let _ = stream.set_read_timeout(timeout);
+    let _ = stream.set_write_timeout(timeout);
+    let mut encoded = serde_json::to_string(&ClientRequest::Ping)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    encoded.push('\n');
+    stream.write_all(encoded.as_bytes())?;
+    stream.flush()?;
+
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line)?;
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "daemon closed connection before replying to ping",
+        ));
+    }
+    match serde_json::from_str::<ServerMessage>(line.trim())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+    {
+        ServerMessage::Pong { pid } => Ok(pid),
+        ServerMessage::Error { message } => Err(io::Error::other(message)),
+        other => Err(io::Error::other(format!(
+            "unexpected ping response: {other:?}"
+        ))),
+    }
+}
+
+/// Read the daemon's status snapshot using the default 1s sampling tick freshness bound (`10s`).
 pub fn read_status(paths: &GatePaths) -> DaemonStatusRead {
+    read_status_with_tick(paths, Duration::from_secs(1))
+}
+
+/// Read the daemon's status snapshot and verify both PID liveness and `updated_at_ms` freshness
+/// against `max(3 * sampling_tick, 10s)`.
+pub fn read_status_with_tick(paths: &GatePaths, sampling_tick: Duration) -> DaemonStatusRead {
+    read_status_with_tick_at(paths, sampling_tick, now_ms())
+}
+
+/// Read the daemon's status snapshot evaluated against an explicit wall-clock `now_epoch_ms`.
+pub fn read_status_with_tick_at(
+    paths: &GatePaths,
+    sampling_tick: Duration,
+    now_epoch_ms: u64,
+) -> DaemonStatusRead {
     let raw = match fs::read_to_string(&paths.status_file) {
         Ok(raw) => raw,
         Err(err) if is_permission_denied(&err) => {
@@ -1014,10 +1063,8 @@ pub fn read_status(paths: &GatePaths) -> DaemonStatusRead {
     let Ok(snapshot) = serde_json::from_str::<StatusSnapshot>(&raw) else {
         return DaemonStatusRead::Offline;
     };
-    if !is_pid_alive(snapshot.daemon_pid) {
-        return DaemonStatusRead::Offline;
-    }
-    DaemonStatusRead::Online(Box::new(snapshot))
+    let alive = is_pid_alive(snapshot.daemon_pid);
+    classify_status_freshness(snapshot, alive, now_epoch_ms, sampling_tick)
 }
 
 fn is_pid_alive(pid: u32) -> bool {

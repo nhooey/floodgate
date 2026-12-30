@@ -200,6 +200,23 @@ impl DaemonActor {
         self.clock.now_ms().saturating_add(self.clock_offset_ms)
     }
 
+    pub(crate) fn systemd_status_summary(&self) -> String {
+        let hold = self
+            .controller
+            .concurrency
+            .hold_reason
+            .map_or_else(String::new, |r| format!(" hold={r}"));
+        format!(
+            "pressure={} heavy={}/{} fast={}/{} queued={}{hold}",
+            self.controller.state,
+            self.state.active_holders.len(),
+            self.budget.heavy_slot_limit,
+            self.state.fast_lane_holders.len(),
+            self.budget.fast_lane_max_slots,
+            self.state.queue.len(),
+        )
+    }
+
     pub(crate) fn has_active_idle_lease(&self) -> bool {
         self.state.active_idle_holder.is_some()
     }
@@ -1940,5 +1957,123 @@ mod tests {
             ServerMessage::Granted { slot_id: 2, .. }
         ));
         assert_eq!(actor.state.active_holders.len(), 2);
+    }
+
+    #[test]
+    fn cfs_throttle_ratio_flows_through_daemon_tick_to_contract_target_limit() {
+        struct ThrottledTelemetry {
+            clock: Arc<FakeClock>,
+            throttle_ratio: std::sync::Mutex<Option<f64>>,
+        }
+
+        impl TelemetrySource for ThrottledTelemetry {
+            fn topology(&self) -> HardwareTopology {
+                HardwareTopology {
+                    perf_cores: 8,
+                    efficiency_cores: 0,
+                    total_memory_bytes: 32 * 1024 * 1024 * 1024,
+                }
+            }
+
+            fn sample(&self) -> TelemetrySnapshot {
+                TelemetrySnapshot {
+                    timestamp_ms: self.clock.now_ms(),
+                    memory_pressure: MemoryPressure::Normal,
+                    thermal_state: ThermalState::Nominal,
+                    cpu_utilization: Some(0.20),
+                    available_memory_pct_override: Some(75.0),
+                    cgroup_cpu_throttle_ratio: *self.throttle_ratio.lock().unwrap(),
+                    ..TelemetrySnapshot::default()
+                }
+            }
+
+            fn count_active_build_processes(&self) -> usize {
+                0
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = FakeClock::new(10_000);
+        let telemetry = Arc::new(ThrottledTelemetry {
+            clock: clock.clone(),
+            throttle_ratio: std::sync::Mutex::new(Some(0.8)),
+        });
+        let sampler = CountingSampler::new();
+
+        let mut policy = PolicyConfig::default();
+        policy.sampling.warmup = Duration::ZERO;
+        policy.concurrency.min_slots = 1;
+        policy.concurrency.max_slots = 3;
+        policy.concurrency.shrink_dwell = Duration::from_secs(3);
+        policy.concurrency.launch_cooldown = Duration::ZERO;
+
+        let paths = GatePaths {
+            socket_path: tmp.path().join("daemon.sock"),
+            status_file: tmp.path().join("status.json"),
+            jobserver_fifo: tmp.path().join("jobserver.fifo"),
+        };
+        let topology = telemetry.topology();
+        let last_sample = telemetry.sample();
+        let mut controller = ControllerState::new(&last_sample, &topology, &policy);
+        controller.concurrency.target_limit = 2;
+        let state = GateState::new();
+        let budget = compute_budget(&topology, &controller, &policy, &state.overrides, 0, None);
+        let jobserver =
+            FifoJobserver::create(paths.jobserver_fifo.clone(), budget.jobserver_token_target)
+                .unwrap();
+
+        let mut actor = DaemonActor::new(
+            DaemonConfig {
+                paths,
+                policy,
+                tick_interval: Duration::from_secs(1),
+                leak_grace: Duration::from_secs(3),
+            },
+            telemetry,
+            sampler,
+            clock.clone(),
+            None,
+            topology,
+            last_sample,
+            IdleTelemetrySnapshot::default(),
+            controller,
+            state,
+            budget,
+            jobserver,
+            1_000,
+            std::process::id(),
+        );
+
+        // Acquire 2 active holders so the pool is busy (not idle).
+        for id in 1..=2u64 {
+            let (q_tx, _q_rx) = mpsc::channel(8);
+            let (d_tx, mut d_rx) = oneshot::channel();
+            actor.handle_command(DaemonCommand::Acquire {
+                client_id: id,
+                pid: 5000 + id as u32,
+                command: format!("cargo build #{id}"),
+                priority_class: PriorityClass::Normal,
+                task_epoch_ms: None,
+                ancestor_pids: Vec::new(),
+                provenance: JobProvenance::default(),
+                fast_lane_hint: false,
+                outbox: ClientOutbox {
+                    queued_tx: q_tx,
+                    decision_tx: Some(d_tx),
+                },
+            });
+            assert!(matches!(
+                d_rx.try_recv().unwrap(),
+                ServerMessage::Granted { .. }
+            ));
+        }
+        assert_eq!(actor.controller.concurrency.target_limit, 2);
+
+        // 4 ticks at 1s intervals -> dwell starts at t=11s and completes at t=14s (3s shrink_dwell).
+        for _ in 0..4 {
+            clock.advance(1_000);
+            actor.handle_telemetry_tick();
+        }
+        assert_eq!(actor.controller.concurrency.target_limit, 1);
     }
 }

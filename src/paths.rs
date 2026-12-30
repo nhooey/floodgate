@@ -3,7 +3,7 @@ use etcetera::base_strategy::{BaseStrategy, Xdg};
 use std::env;
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const APP_NAME: &str = "floodgate";
@@ -103,10 +103,40 @@ pub fn resolve_repo_root(cwd: &Path) -> Option<PathBuf> {
     resolve_repo_root_with(cwd, |dir| dir.join(".git").exists())
 }
 
-/// Ensure a runtime directory exists with owner-only `0700` permissions.
+fn effective_uid() -> u32 {
+    // geteuid() is infallible and has no preconditions.
+    unsafe { libc::geteuid() }
+}
+
+/// Return `true` if `dir` exists as a directory owned by the effective user with no group/other
+/// permission bits (`mode & 0o077 == 0`).
+pub fn is_dir_private_owner_only(dir: &Path) -> io::Result<bool> {
+    let meta = fs::symlink_metadata(dir)?;
+    let my_uid = effective_uid();
+    Ok(meta.is_dir() && meta.uid() == my_uid && (meta.mode() & 0o077) == 0)
+}
+
+/// Ensure a runtime directory exists with owner-only `0700` permissions via `DirBuilderExt::mode`.
+/// Existing directories that are foreign-owned or carry the sticky bit (such as `/tmp`) are left
+/// untouched rather than failing with `EPERM`.
 pub fn ensure_runtime_dir(dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    if !dir.exists() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        return Ok(());
+    }
+    let meta = fs::symlink_metadata(dir)?;
+    let my_uid = effective_uid();
+    let is_sticky = (meta.mode() & 0o1000) != 0;
+    if meta.is_dir() && meta.uid() == my_uid && !is_sticky && (meta.mode() & 0o777) != 0o700 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
     Ok(())
 }
 

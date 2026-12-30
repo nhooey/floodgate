@@ -1,18 +1,17 @@
 use clap::{Parser, Subcommand, ValueEnum};
 use floodgate::client::{
-    RunOptions, SubscribeOptions, exit_code_from_i32, read_status, run_gated_command,
-    run_subscribe, send_cancel_queued, send_clear_override, send_override_update,
-    send_reprioritize,
+    OutputFormat, RunOptions, SubscribeOptions, evaluate_health, exit_code_from_i32, format_health,
+    format_status_with_mode, read_status_with_tick, run_gated_command, run_subscribe,
+    send_cancel_queued, send_clear_override, send_override_update, send_ping, send_reprioritize,
 };
 use floodgate::config::{Config, DEFAULTS_YAML};
 use floodgate::core::{ControllerState, PriorityClass, step};
 use floodgate::daemon::{DaemonConfig, run_daemon_foreground_with_factory};
-use floodgate::format::format_status;
 use floodgate::paths::GatePaths;
 use floodgate::shim::{
     ShimInvocationOptions, detect_multicall_invocation, run_shim, run_shim_dry_run,
 };
-use floodgate::telemetry::{NativeTelemetry, TelemetrySource};
+use floodgate::telemetry::{NativeTelemetry, TelemetrySource, now_ms};
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -187,8 +186,23 @@ enum Commands {
     /// Read and display the daemon's atomic JSON status snapshot.
     Status {
         /// Emit machine-readable JSON output.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "markdown")]
         json: bool,
+
+        /// Emit GitHub Flavored Markdown tables.
+        #[arg(long, conflicts_with = "json")]
+        markdown: bool,
+    },
+
+    /// Verify daemon reachability (Ping/Pong) and status freshness (exit 0 healthy, 1 degraded, 2 unreachable/stale).
+    Health {
+        /// Emit machine-readable JSON output.
+        #[arg(long, conflicts_with = "markdown")]
+        json: bool,
+
+        /// Emit GitHub Flavored Markdown table output.
+        #[arg(long, conflicts_with = "json")]
+        markdown: bool,
     },
 
     /// Dynamically adjust daemon slot or jobserver token caps with a bounded TTL lease.
@@ -323,6 +337,16 @@ enum Commands {
         #[arg(long)]
         jsonl: bool,
     },
+}
+
+fn output_format_from_flags(json: bool, markdown: bool) -> OutputFormat {
+    if json {
+        OutputFormat::Json
+    } else if markdown {
+        OutputFormat::Markdown
+    } else {
+        OutputFormat::Text
+    }
 }
 
 fn run_sample(
@@ -523,18 +547,21 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Commands::Status { json } => {
-            let config_runtime_dir = Config::load(cli.config.as_deref())
-                .ok()
-                .and_then(|c| c.runtime_dir);
+        Commands::Status { json, markdown } => {
+            let loaded_cfg = Config::load(cli.config.as_deref()).ok();
+            let sampling_tick = loaded_cfg
+                .as_ref()
+                .map_or(Duration::from_secs(1), |c| c.sampling.tick);
+            let config_runtime_dir = loaded_cfg.and_then(|c| c.runtime_dir);
             let paths = GatePaths::resolve_with_runtime_dir(
                 config_runtime_dir,
                 cli.socket,
                 cli.status_file,
                 cli.jobserver_fifo,
             );
-            let read = read_status(&paths);
-            match format_status(&read, json) {
+            let read = read_status_with_tick(&paths, sampling_tick);
+            let mode = output_format_from_flags(json, markdown);
+            match format_status_with_mode(&read, mode) {
                 Ok(text) => {
                     println!("{text}");
                     ExitCode::SUCCESS
@@ -542,6 +569,36 @@ fn main() -> ExitCode {
                 Err(err) => {
                     eprintln!("floodgate status error: {err}");
                     ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::Health { json, markdown } => {
+            let loaded_cfg = Config::load(cli.config.as_deref()).ok();
+            let sampling_tick = loaded_cfg
+                .as_ref()
+                .map_or(Duration::from_secs(1), |c| c.sampling.tick);
+            let starvation_ms = loaded_cfg.as_ref().map_or(10 * 60 * 1000, |c| {
+                u64::try_from(c.starvation.max_wait.as_millis()).unwrap_or(u64::MAX)
+            });
+            let config_runtime_dir = loaded_cfg.and_then(|c| c.runtime_dir);
+            let paths = GatePaths::resolve_with_runtime_dir(
+                config_runtime_dir,
+                cli.socket,
+                cli.status_file,
+                cli.jobserver_fifo,
+            );
+            let ping_res = send_ping(&paths.socket_path).map_err(|e| e.to_string());
+            let read = read_status_with_tick(&paths, sampling_tick);
+            let report = evaluate_health(&read, ping_res, starvation_ms, now_ms());
+            let mode = output_format_from_flags(json, markdown);
+            match format_health(&report, mode) {
+                Ok(text) => {
+                    println!("{text}");
+                    ExitCode::from(report.exit_code)
+                }
+                Err(err) => {
+                    eprintln!("floodgate health error: {err}");
+                    ExitCode::from(2)
                 }
             }
         }
@@ -1196,5 +1253,39 @@ mod tests {
                 action: QueueCommands::Cancel { request_id: 99, .. }
             }
         ));
+    }
+
+    #[test]
+    fn cli_parses_status_and_health_format_flags_mutually_exclusive() {
+        assert!(matches!(
+            Cli::try_parse_from(["floodgate", "status", "--markdown"])
+                .unwrap()
+                .command,
+            Commands::Status {
+                json: false,
+                markdown: true
+            }
+        ));
+        assert!(Cli::try_parse_from(["floodgate", "status", "--json", "--markdown"]).is_err());
+
+        assert!(matches!(
+            Cli::try_parse_from(["floodgate", "health", "--json"])
+                .unwrap()
+                .command,
+            Commands::Health {
+                json: true,
+                markdown: false
+            }
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["floodgate", "health", "--markdown"])
+                .unwrap()
+                .command,
+            Commands::Health {
+                json: false,
+                markdown: true
+            }
+        ));
+        assert!(Cli::try_parse_from(["floodgate", "health", "--json", "--markdown"]).is_err());
     }
 }

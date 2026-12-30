@@ -5,6 +5,10 @@ use super::types::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Calibrated Linux cgroup v2 CFS throttle saturation threshold (`delta_nr_throttled / delta_nr_periods`).
+/// Sustained throttling at or above this ratio across `shrink_dwell` contracts concurrency.
+pub const CFS_THROTTLE_SATURATION_THRESHOLD: f64 = 0.5;
+
 /// Previous monotonic counter readings for computing page-delta rates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CounterSnapshot {
@@ -186,6 +190,8 @@ pub struct PressureSignals {
     pub available_memory_pct: Option<f64>,
     #[serde(default)]
     pub cpu_utilization: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_cpu_throttle_ratio: Option<f64>,
     pub warmed_up: bool,
     pub exit_condition: Option<String>,
 }
@@ -205,6 +211,8 @@ pub struct ControllerState {
     pub last_counters: Option<CounterSnapshot>,
     pub last_load_avg_1m: f64,
     pub last_cpu_utilization: Option<f64>,
+    #[serde(default)]
+    pub last_cgroup_cpu_throttle_ratio: Option<f64>,
     pub last_headroom_gib: Option<f64>,
     pub last_available_pct: Option<f64>,
     pub concurrency: ConcurrencyState,
@@ -226,6 +234,7 @@ impl ControllerState {
             last_counters: None,
             last_load_avg_1m: snap.load_avg_1m,
             last_cpu_utilization: snap.cpu_utilization,
+            last_cgroup_cpu_throttle_ratio: snap.cgroup_cpu_throttle_ratio,
             last_headroom_gib: snap.swap_headroom_gib(),
             last_available_pct: snap.available_memory_pct(topology.total_memory_bytes),
             concurrency: ConcurrencyState::new(min_slots),
@@ -314,6 +323,12 @@ impl ControllerState {
                 self.ewma.decompress_mib_per_s
             ));
         }
+        if let Some(ratio) = self
+            .last_cgroup_cpu_throttle_ratio
+            .filter(|&r| r >= CFS_THROTTLE_SATURATION_THRESHOLD)
+        {
+            out.push(format!("cgroup CFS throttled {:.0}%", ratio * 100.0));
+        }
         out
     }
 
@@ -336,6 +351,7 @@ impl ControllerState {
             swap_headroom_gib: self.last_headroom_gib,
             available_memory_pct: self.last_available_pct,
             cpu_utilization: self.last_cpu_utilization,
+            cgroup_cpu_throttle_ratio: self.last_cgroup_cpu_throttle_ratio,
             warmed_up: self.is_warmed_up(cfg),
             exit_condition: self.exit_condition(cfg),
         }
@@ -614,9 +630,13 @@ fn step_concurrency(
     }
 
     let cpu_util_pct = snap.cpu_utilization.map(|u| (u * 100.0).clamp(0.0, 100.0));
+    let cfs_throttled = snap
+        .cgroup_cpu_throttle_ratio
+        .is_some_and(|ratio| ratio >= CFS_THROTTLE_SATURATION_THRESHOLD);
 
-    // 4. Additive contraction (-1 after `shrink_dwell`) when host CPU > `shrink_cpu_min`.
-    if cpu_util_pct.is_some_and(|pct| pct > cfg.shrink_cpu_min) {
+    // 4. Additive contraction (-1 after `shrink_dwell`) when host CPU > `shrink_cpu_min`
+    //    or Linux cgroup v2 CFS throttling saturates (`delta_nr_throttled / delta_nr_periods >= 0.5`).
+    if cpu_util_pct.is_some_and(|pct| pct > cfg.shrink_cpu_min) || cfs_throttled {
         if target_limit > min_slots {
             let shrink_since = prev.shrink_since_ms.unwrap_or(now);
             if now.saturating_sub(shrink_since) >= cfg.shrink_dwell_ms() {
@@ -836,6 +856,7 @@ pub fn step_with_observation(
         last_counters: Some(CounterSnapshot::from_telemetry(snap)),
         last_load_avg_1m: snap.load_avg_1m,
         last_cpu_utilization: snap.cpu_utilization,
+        last_cgroup_cpu_throttle_ratio: snap.cgroup_cpu_throttle_ratio,
         last_headroom_gib: headroom_gib,
         last_available_pct: avail_mem_pct,
         concurrency,
@@ -1369,6 +1390,7 @@ mod tests {
             swapfile_limit: 100,
             swapfile_size_max: GIB_U64,
             vm_volume_free_bytes: 176 * GIB_U64,
+            ..TelemetrySnapshot::default()
         };
 
         let mut ctrl = ControllerState::new(&snap, &topo, &cfg);
@@ -1389,5 +1411,94 @@ mod tests {
         assert!(ctrl.concurrency.hold_reason.is_some());
         let budget = compute_budget(&topo, &ctrl, &cfg, &PolicyOverrideSet::default(), 0, None);
         assert_eq!(budget.heavy_slot_limit, 0);
+    }
+
+    #[test]
+    fn cfs_throttle_saturation_contracts_after_shrink_dwell_and_filters_transient_jitter() {
+        let topo = sample_topology();
+        let cfg = warm_policy();
+        let mut snap = nominal_telemetry(0);
+        // Host-wide CPU looks low (25% on a 12-core box), but cgroup CFS quota is saturated.
+        snap.cpu_utilization = Some(0.25);
+        snap.cgroup_cpu_throttle_ratio = Some(0.8);
+
+        let mut ctrl = ControllerState::new(&snap, &topo, &cfg);
+        ctrl.concurrency.target_limit = 3;
+        let obs = ConcurrencyObservation {
+            active_heavy: 3,
+            queued_heavy: 1,
+            has_low_cpu_or_opaque_holder: false,
+            last_heavy_grant_at_ms: Some(0),
+        };
+
+        // Single-tick transient throttle spike (t = 1s), then drops below 0.5 at t = 2s -> no shrink.
+        snap.timestamp_ms = 1_000;
+        ctrl = step_with_observation(&ctrl, &snap, &topo, &cfg, obs);
+        assert_eq!(ctrl.concurrency.target_limit, 3);
+        assert_eq!(ctrl.concurrency.shrink_since_ms, Some(1_000));
+
+        snap.timestamp_ms = 2_000;
+        snap.cgroup_cpu_throttle_ratio = Some(0.49);
+        ctrl = step_with_observation(&ctrl, &snap, &topo, &cfg, obs);
+        assert_eq!(ctrl.concurrency.target_limit, 3);
+        assert_eq!(ctrl.concurrency.shrink_since_ms, None);
+
+        // Sustained CFS throttling >= 0.5 starting at t = 3s contracts after 3s shrink_dwell (t = 6s).
+        snap.cgroup_cpu_throttle_ratio = Some(0.8);
+        for sec in 3..=5u64 {
+            snap.timestamp_ms = sec * 1_000;
+            ctrl = step_with_observation(&ctrl, &snap, &topo, &cfg, obs);
+            assert_eq!(
+                ctrl.concurrency.target_limit, 3,
+                "must wait shrink_dwell before contracting at t={sec}s"
+            );
+        }
+        snap.timestamp_ms = 6_000;
+        ctrl = step_with_observation(&ctrl, &snap, &topo, &cfg, obs);
+        assert_eq!(ctrl.concurrency.target_limit, 2);
+        assert_eq!(ctrl.signals(&cfg).cgroup_cpu_throttle_ratio, Some(0.8));
+        assert!(
+            ctrl.reasons(&cfg)
+                .iter()
+                .any(|r| r.contains("cgroup CFS throttled")),
+            "expected CFS throttle reason, got {:?}",
+            ctrl.reasons(&cfg)
+        );
+    }
+
+    #[test]
+    fn linux_cgroup_available_memory_override_and_fixed_zram_swap_headroom() {
+        let topo = sample_topology();
+        let cfg = warm_policy();
+
+        // Idle Linux host with 4 GiB fixed zram swap (`swapfile_limit == 0`, `vm_volume_free_bytes == 0`):
+        // swap_headroom_bytes() must be None so macOS's 16 GiB swapfile threshold never falsely fires.
+        let mut snap = TelemetrySnapshot {
+            timestamp_ms: 0,
+            memory_pressure: MemoryPressure::Normal,
+            thermal_state: ThermalState::Nominal,
+            swap_used_bytes: 0,
+            swap_total_bytes: 4 * GIB_U64,
+            available_memory_pct_override: Some(78.5),
+            ..TelemetrySnapshot::default()
+        };
+        assert_eq!(snap.swap_headroom_bytes(), None);
+        assert_eq!(
+            snap.available_memory_pct(topo.total_memory_bytes),
+            Some(78.5)
+        );
+        let ctrl = ControllerState::new(&snap, &topo, &cfg);
+        assert_eq!(ctrl.state, PressureState::Normal);
+        assert_eq!(ctrl.concurrency.hold_reason, None);
+
+        // Cgroup MemoryHigh ceiling drops fractional available_memory_pct to 0.4% -> immediate hold.
+        snap.timestamp_ms = 1_000;
+        snap.available_memory_pct_override = Some(0.4);
+        let held = step(&ctrl, &snap, &topo, &cfg);
+        assert_eq!(
+            held.concurrency.hold_reason,
+            Some(AdmissionHoldReason::LowAvailableMemory)
+        );
+        assert_eq!(held.state, PressureState::Pressured);
     }
 }

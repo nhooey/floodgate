@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - cgroup-v2-and-procfs-linux-telemetry
   - socket-hardening-healthcheck-and-markdown-cli

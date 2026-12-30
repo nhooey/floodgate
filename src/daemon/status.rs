@@ -9,10 +9,15 @@ use crate::protocol::{
     StatusSnapshot, SubscriberSummary,
 };
 use crate::telemetry::now_ms;
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+
+static STATUS_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) type StatusSignal = Arc<(Mutex<u64>, Condvar)>;
 
@@ -104,22 +109,56 @@ pub(crate) fn build_status_snapshot(
     }
 }
 
-/// Write `status.json` atomically via sibling temp file + rename so readers never observe partial JSON.
+/// Write `status.json` atomically with mode `0600` via an exclusive (`O_EXCL`) sibling temp file
+/// + rename so readers never observe partial JSON or permissive permissions.
 pub fn write_status_atomic(path: &Path, snapshot: &StatusSnapshot) -> io::Result<()> {
     if let Some(parent) = path.parent() {
-        ensure_runtime_dir(parent)?;
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            ensure_runtime_dir(parent)?;
+        }
     }
-    let tmp_name = format!(
-        ".{}.tmp.{}",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("status.json"),
-        std::process::id()
-    );
-    let tmp_path = path.with_file_name(tmp_name);
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("status.json");
+    let pid = std::process::id();
     let payload = serde_json::to_vec_pretty(snapshot)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    fs::write(&tmp_path, payload)?;
-    fs::rename(&tmp_path, path)?;
-    Ok(())
+
+    let mut staged = None;
+    for _ in 0..32 {
+        let seq = STATUS_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = path.with_file_name(format!(".{base_name}.tmp.{pid}.{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp_path)
+        {
+            Ok(file) => {
+                staged = Some((tmp_path, file));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let (tmp_path, mut file) = staged.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary file for atomic status write",
+        )
+    })?;
+    let write_res = (|| -> io::Result<()> {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.write_all(&payload)?;
+        file.flush()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
 }

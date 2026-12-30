@@ -670,3 +670,237 @@ fn shim_dry_run_emits_structured_decision_without_spawning_tool() {
     assert!(!bad_args.status.success());
     assert!(!sentinel.exists(), "nix binary must not be spawned");
 }
+
+#[test]
+fn socket_and_status_permissions_hardened_in_private_and_shared_dirs() {
+    // 1. Private runtime directory (created with 0700) -> daemon.sock 0600, status.json 0600.
+    let tmp = TempDir::new().unwrap();
+    let rt_dir = tmp.path().join("private-rt");
+    let tel = FakeTelemetry::nominal();
+    let paths = test_paths(&rt_dir);
+    let handle = spawn_daemon(
+        DaemonConfig {
+            paths: paths.clone(),
+            policy: fast_test_policy(1),
+            tick_interval: Duration::from_millis(50),
+            leak_grace: Duration::from_millis(200),
+        },
+        tel,
+    )
+    .expect("start daemon in private runtime dir");
+    wait_for_status(&handle, &paths, |_| true);
+
+    assert_eq!(
+        fs::metadata(&rt_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&paths.socket_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&paths.status_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    handle.stop().unwrap();
+
+    // 2. Shared directory (0755) -> sibling 0700 temp dir + atomic rename yields 0600 socket
+    //    without altering the shared directory mode or leaking `.fg-*` directories.
+    let shared_dir = tmp.path().join("shared-dir");
+    fs::create_dir(&shared_dir).unwrap();
+    fs::set_permissions(&shared_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let shared_paths = GatePaths {
+        socket_path: shared_dir.join("daemon.sock"),
+        status_file: shared_dir.join("status.json"),
+        jobserver_fifo: rt_dir.join("jobserver.fifo"),
+    };
+    let handle2 = spawn_daemon(
+        DaemonConfig {
+            paths: shared_paths.clone(),
+            policy: fast_test_policy(1),
+            tick_interval: Duration::from_millis(50),
+            leak_grace: Duration::from_millis(200),
+        },
+        FakeTelemetry::nominal(),
+    )
+    .expect("start daemon with socket in shared dir");
+    wait_for_status(&handle2, &shared_paths, |_| true);
+
+    assert_eq!(
+        fs::metadata(&shared_dir).unwrap().permissions().mode() & 0o777,
+        0o755,
+        "shared directory mode must remain unchanged"
+    );
+    assert_eq!(
+        fs::metadata(&shared_paths.socket_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&shared_paths.status_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let leftover_tmp: Vec<_> = fs::read_dir(&shared_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".fg-"))
+        .collect();
+    assert!(
+        leftover_tmp.is_empty(),
+        "unexpected leftover temp dirs: {leftover_tmp:?}"
+    );
+    handle2.stop().unwrap();
+}
+
+#[test]
+fn health_exit_codes_staleness_and_markdown_status_cli() {
+    let tmp = TempDir::new().unwrap();
+    let empty_cfg = tmp.path().join("empty-cfg");
+    fs::create_dir_all(&empty_cfg).unwrap();
+
+    // 1. Unreachable (exit 2) across plain, --json, and --markdown.
+    let missing_paths = test_paths(&tmp.path().join("missing"));
+    for extra in [&[][..], &["--json"][..], &["--markdown"][..]] {
+        let mut cmd = floodgate_cmd();
+        cmd.env("XDG_CONFIG_HOME", &empty_cfg).args([
+            "--socket",
+            missing_paths.socket_path.to_str().unwrap(),
+            "--status-file",
+            missing_paths.status_file.to_str().unwrap(),
+            "health",
+        ]);
+        cmd.args(extra);
+        let out = cmd.output().expect("run health on missing daemon");
+        assert_eq!(out.status.code(), Some(2), "flags={extra:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if extra == ["--json"] {
+            let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(json["state"], "unreachable");
+            assert_eq!(json["exit_code"], 2);
+        } else if extra == ["--markdown"] {
+            assert!(stdout.contains("| State | unreachable |"), "{stdout}");
+        }
+    }
+
+    // 2. Healthy (exit 0) and status --markdown.
+    let tel = FakeTelemetry::nominal();
+    let (paths, handle) = start_test_daemon_with_policy(
+        &tmp,
+        tel.clone(),
+        fast_test_policy(2),
+        Duration::from_millis(25),
+    );
+    wait_for_status(&handle, &paths, |_| true);
+
+    let health_ok = floodgate_cmd()
+        .env("XDG_CONFIG_HOME", &empty_cfg)
+        .args([
+            "--socket",
+            paths.socket_path.to_str().unwrap(),
+            "--status-file",
+            paths.status_file.to_str().unwrap(),
+            "health",
+            "--json",
+        ])
+        .output()
+        .expect("run health on healthy daemon");
+    assert_eq!(
+        health_ok.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&health_ok.stdout),
+        String::from_utf8_lossy(&health_ok.stderr)
+    );
+    let ok_json: serde_json::Value = serde_json::from_slice(&health_ok.stdout).unwrap();
+    assert_eq!(ok_json["state"], "healthy");
+
+    let status_md = floodgate_cmd()
+        .env("XDG_CONFIG_HOME", &empty_cfg)
+        .args([
+            "--socket",
+            paths.socket_path.to_str().unwrap(),
+            "--status-file",
+            paths.status_file.to_str().unwrap(),
+            "status",
+            "--markdown",
+        ])
+        .output()
+        .expect("run status --markdown");
+    assert!(status_md.status.success());
+    let md_text = String::from_utf8_lossy(&status_md.stdout);
+    assert!(md_text.contains("| Metric | Value |"), "{md_text}");
+    assert!(md_text.contains("| State | online |"), "{md_text}");
+
+    // 3. Degraded (exit 1) under active critical memory pressure hold.
+    tel.set_pressure(floodgate::core::MemoryPressure::Critical);
+    wait_for_status(&handle, &paths, |s| s.heavy_slots.hold_reason.is_some());
+
+    let health_deg = floodgate_cmd()
+        .env("XDG_CONFIG_HOME", &empty_cfg)
+        .args([
+            "--socket",
+            paths.socket_path.to_str().unwrap(),
+            "--status-file",
+            paths.status_file.to_str().unwrap(),
+            "health",
+            "--markdown",
+        ])
+        .output()
+        .expect("run health on degraded daemon");
+    assert_eq!(
+        health_deg.status.code(),
+        Some(1),
+        "stdout={}",
+        String::from_utf8_lossy(&health_deg.stdout)
+    );
+    let deg_md = String::from_utf8_lossy(&health_deg.stdout);
+    assert!(deg_md.contains("| State | degraded |"), "{deg_md}");
+
+    // 4. Stale (exit 2) when status.json has an old updated_at_ms despite live daemon PID.
+    let mut stale_paths = paths.clone();
+    stale_paths.status_file = tmp.path().join("stale-status.json");
+    let mut snap: floodgate::protocol::StatusSnapshot =
+        serde_json::from_slice(&fs::read(&paths.status_file).unwrap()).unwrap();
+    snap.updated_at_ms = snap.updated_at_ms.saturating_sub(60_000);
+    floodgate::daemon::write_status_atomic(&stale_paths.status_file, &snap).unwrap();
+
+    assert!(
+        matches!(read_status(&stale_paths), DaemonStatusRead::Stale { .. }),
+        "expected DaemonStatusRead::Stale"
+    );
+
+    let health_stale = floodgate_cmd()
+        .env("XDG_CONFIG_HOME", &empty_cfg)
+        .args([
+            "--socket",
+            paths.socket_path.to_str().unwrap(),
+            "--status-file",
+            stale_paths.status_file.to_str().unwrap(),
+            "health",
+            "--json",
+        ])
+        .output()
+        .expect("run health on stale status");
+    assert_eq!(health_stale.status.code(), Some(2));
+    let stale_json: serde_json::Value = serde_json::from_slice(&health_stale.stdout).unwrap();
+    assert_eq!(stale_json["state"], "stale");
+    assert_eq!(stale_json["reachable"], true);
+    assert_eq!(stale_json["fresh"], false);
+
+    handle.stop().unwrap();
+}

@@ -1,5 +1,5 @@
 ---
-state: approved
+state: implemented
 needs:
   - shim-classification-goal
   - dynamic-concurrency-and-fairness-goal

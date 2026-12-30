@@ -23,8 +23,8 @@ pub use idle_gate::{
     AdmissionClass, IdleAdmissionRequest, IdleDenialReason, evaluate_idle_admission,
 };
 pub use pressure::{
-    ControllerState, CounterSnapshot, PressureSignals, RateEwma, SignalLevels, step,
-    step_with_observation,
+    CFS_THROTTLE_SATURATION_THRESHOLD, ControllerState, CounterSnapshot, PressureSignals, RateEwma,
+    SignalLevels, step, step_with_observation,
 };
 pub use query::{
     CompiledEventQuery, KNOWN_EVENT_IDENTIFIERS, QueryCompileError, SubscriberCooldown,

@@ -372,7 +372,7 @@ fn sigkill_of_gated_process_releases_slot_immediately() {
             "run",
             "--no-taskpolicy",
             "--",
-            "/bin/sleep",
+            "sleep",
             "30",
         ])
         .stdout(Stdio::null())
@@ -532,7 +532,7 @@ fn provenance_and_live_holder_health_reported_in_status_json() {
             "run",
             "--no-taskpolicy",
             "--",
-            "/bin/sleep",
+            "sleep",
             "10",
         ])
         .spawn()
