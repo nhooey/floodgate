@@ -1,21 +1,23 @@
 # floodgate
 
-Native macOS-aware Rust resource coordination daemon, heavy-command gate CLI (`floodgate`), and idle-gated maintenance runner (`idle-maintenance`).
+Native macOS- and Linux-aware Rust resource coordination daemon, heavy-command gate CLI (`floodgate`), and idle-gated maintenance runner (`idle-maintenance`).
 `README.md` describes the CLI subcommands and exported Nix modules; `flake.nix` packages both binaries and exports the Darwin, NixOS, and Home Manager modules.
 
 ## Layout
 
-- **`flake.nix`:** root `flake-parts` entrypoint exporting `packages`, `lib.mkShimDir`, `darwinModules`, `nixosModules`, and `homeManagerModules`, with `dev/` partitioned for `checks`, `devShells`, and `formatter`.
+- **`flake.nix`:** root `flake-parts` entrypoint exporting `packages`, `lib.mkShimDir`, `darwinModules`, `nixosModules`, `homeManagerModules`, and opt-in Linux `systemd-nspawn` tests under `legacyPackages.<linux-system>.tests.*`, with `dev/` partitioned for `checks`, `devShells`, and `formatter`.
+- **`config/defaults.yaml`:** embedded `kebab-case` default configuration loaded and merged via `cli-plugin-config`.
 - **`dev/`:** partitioned development sub-flake (`dev/flake.nix` and `dev/flake-module.nix`) providing the dev shell, `treefmt-nix` formatting, Crane checks, Nix module evaluation checks, and the `mkShimDir` check.
 - **`nix/crane.nix`:** shared Crane build and check definitions invoked by `flake.nix` and `dev/flake-module.nix`.
 - **`nix/modules/`:** exported Nix modules and their shared helpers:
-  - `darwin.nix` and `home-manager.nix`: `services.floodgate` modules backed by `launchd-agent.nix`.
+  - `darwin.nix`, `nixos.nix`, and `home-manager.nix`: `services.floodgate` modules backed by `floodgate-common.nix` and `launchd-agent.nix`.
   - `darwin-idle-maintenance.nix`, `home-idle-maintenance.nix`, and `nixos-idle-maintenance.nix`: `services.idle-maintenance` modules backed by `idle-maintenance-common.nix`.
+- **`nix/tests/`:** opt-in `pkgs.testers.runNixOSTest` `containers.<name>` (`systemd-nspawn`) suites (`floodgate-service` and `idle-maintenance-service`).
 - **`src/`:** single-crate Rust implementation exposing two binaries:
   - `main.rs` and `bin/idle-maintenance.rs`: CLI entrypoints for `floodgate` and `idle-maintenance`.
-  - `lib.rs`, `core/` (`types`, `pressure`, `budget`, `idle_gate`, `scheduler`, `events`, `query`), `config.rs`, `protocol.rs`, `epoch.rs`, `paths.rs`, `shim.rs`, `idle.rs`, and `maintenance.rs`: pure `#![forbid(unsafe_code)]` domain logic, CEL event filtering, configuration validation, protocol types, and maintenance IR evaluation.
-  - `daemon.rs`, `client.rs`, `jobserver.rs`, `process_tree.rs`, and `telemetry.rs`: single-threaded Tokio Unix-socket admission/event daemon, synchronous CLI/shim client, GNU Make 4.4 FIFO jobserver, process-tree tracking, and platform telemetry edges.
-- **`tests/`:** integration suites (`tests/integration/`, `tests/maintenance.rs`), shell check script (`tests/checks/mk-shim-dir-check.sh`), and YAML/shell fixtures under `tests/fixtures/`.
+  - `lib.rs`, `core/` (`types`, `pressure`, `budget`, `duration`, `idle_gate`, `scheduler`, `shim_classify`, `events`, `query`), `config.rs`, `format.rs`, `protocol.rs`, `epoch.rs`, `paths.rs`, `shim.rs`, `idle.rs`, and `maintenance.rs`: pure `#![forbid(unsafe_code)]` domain logic (headroom-driven dynamic concurrency pool with `5s` launch cooldown, bounded fast lane with `10s` demotion, soft per-repo DRR, per-key recency-decayed duration memory, single-pass shim classification, CEL event filtering), configuration loading, formatting, protocol types, and maintenance IR evaluation.
+  - `daemon/` (`mod`, `actor`, `connection`, `status`), `client.rs`, `jobserver.rs`, `process_tree.rs`, and `telemetry.rs`: single-threaded Tokio Unix-socket (`0o600` inside `0o700`) admission/event daemon, synchronous CLI/shim client, GNU Make 4.4 FIFO jobserver, process-tree tracking, and Darwin (Mach/GCD/IOKit) + Linux (cgroup v2/`procfs`/optional PSI) telemetry edges.
+- **`tests/`:** Layer 1 deterministic DES + `proptest`/`rstest`/`insta` suite (`tests/sim/`, `tests/snapshots/`), Layer 2 process integration suites (`tests/integration/`, `tests/maintenance.rs`), Layer 3 opt-in Linux `systemd-run --user --scope` chaos scripts (`tests/chaos/`), shell check script (`tests/checks/mk-shim-dir-check.sh`), and YAML/shell fixtures under `tests/fixtures/`.
 - **`plans/`:** declarative planning documents.
 
 ## Build and test
