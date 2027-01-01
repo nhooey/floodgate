@@ -193,13 +193,15 @@ fn classify_with_live_env(
         Vec::new()
     };
     let env_present = |var: &str| env::var_os(var).is_some_and(|v| !v.is_empty());
-    let is_interactive_tty = io::stdin().is_terminal() && io::stderr().is_terminal();
+    let is_stderr_tty = io::stderr().is_terminal();
+    let is_interactive_tty = io::stdin().is_terminal() && is_stderr_tty;
     let cwd = env::current_dir().ok();
     let ctx = ShimClassifyContext {
         env_class: env_class.as_deref(),
         env_present: &env_present,
         ancestors: &ancestors,
         is_interactive_tty,
+        is_stderr_tty,
         cwd: cwd.as_deref(),
         probe_path: &probe_fs_path,
         nix_store_prefix: Path::new(DEFAULT_NIX_STORE_PREFIX),
@@ -542,21 +544,43 @@ mod tests {
             ..ShimToolConfig::default()
         };
 
-        let ctx_direnv = ShimClassifyContext {
+        let ctx_direnv_headless = ShimClassifyContext {
             env_class: None,
             env_present: &direnv_env,
             ancestors: &[],
-            is_interactive_tty: true,
+            is_interactive_tty: false,
+            is_stderr_tty: false,
             cwd: None,
             probe_path: &no_fs,
             nix_store_prefix: Path::new(DEFAULT_NIX_STORE_PREFIX),
         };
-        let res =
-            classify_shim_invocation("nix", &os_args(&["build", ".#default"]), &rule, &ctx_direnv);
+        let res = classify_shim_invocation(
+            "nix",
+            &os_args(&["build", ".#default"]),
+            &rule,
+            &ctx_direnv_headless,
+        );
         assert_eq!(
             res.decision,
             ShimDecision::Gate(GateSpec {
                 priority: PriorityClass::Batch
+            })
+        );
+
+        let ctx_direnv_tty = ShimClassifyContext {
+            is_stderr_tty: true,
+            ..ctx_direnv_headless
+        };
+        let res_tty = classify_shim_invocation(
+            "nix",
+            &os_args(&["build", ".#default"]),
+            &rule,
+            &ctx_direnv_tty,
+        );
+        assert_eq!(
+            res_tty.decision,
+            ShimDecision::Gate(GateSpec {
+                priority: PriorityClass::Interactive
             })
         );
 

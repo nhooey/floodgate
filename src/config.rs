@@ -897,6 +897,16 @@ priority:
                 .fast_lane_subcommands
                 .contains(&SubcommandPattern::Single("check".to_string()))
         );
+        assert!(
+            default_cfg.shims["nix"]
+                .fast_lane_subcommands
+                .contains(&SubcommandPattern::Single("print-dev-env".to_string()))
+        );
+        assert!(
+            !default_cfg.shims["nix"]
+                .subcommands
+                .contains(&SubcommandPattern::Single("print-dev-env".to_string()))
+        );
 
         let yaml = include_str!("../tests/fixtures/config/shims-valid.yaml");
         let cfg = Config::from_yaml_str(yaml).expect("valid shims YAML should load");

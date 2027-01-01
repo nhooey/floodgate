@@ -141,8 +141,9 @@ pub struct ShimToolConfig {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub class_rules: Vec<ShimClassRule>,
 
-    /// Apply built-in bulk/interactive priority rules (demote `.direnv` / `direnv` gated builds to
-    /// `batch` and promote interactive TTY invocations to `interactive`; default: true).
+    /// Apply built-in bulk/interactive priority rules (promote interactive TTY invocations and
+    /// TTY-attached `direnv` runs to `interactive`, and demote headless `direnv` / `.direnv`
+    /// automation to `batch`; default: true).
     #[serde(default = "serde_true", skip_serializing_if = "is_true")]
     pub builtin_class_rules: bool,
 
@@ -369,6 +370,7 @@ pub struct ShimClassifyContext<'a> {
     pub env_present: &'a dyn Fn(&str) -> bool,
     pub ancestors: &'a [String],
     pub is_interactive_tty: bool,
+    pub is_stderr_tty: bool,
     pub cwd: Option<&'a Path>,
     pub probe_path: &'a dyn Fn(&Path) -> PathProbe,
     pub nix_store_prefix: &'a Path,
@@ -386,6 +388,7 @@ impl<'a> ShimClassifyContext<'a> {
             env_present,
             ancestors: &[],
             is_interactive_tty: false,
+            is_stderr_tty: false,
             cwd: None,
             probe_path,
             nix_store_prefix: Path::new(DEFAULT_NIX_STORE_PREFIX),
@@ -791,8 +794,8 @@ const NIX_BUILD_FORCING_FLAGS: &[&str] = &[
     "--override-input",
 ];
 
-const BUILTIN_BULK_ANCESTORS: &[&str] = &["direnv", "nix-direnv"];
-const BUILTIN_BULK_ENV_VARS: &[&str] = &["DIRENV_IN_ENVRC"];
+const BUILTIN_DIRENV_ANCESTORS: &[&str] = &["direnv", "nix-direnv"];
+const BUILTIN_DIRENV_ENV_VARS: &[&str] = &["DIRENV_IN_ENVRC"];
 const BUILTIN_BULK_ARG_SUBSTRINGS: &[&str] = &["/.direnv/", ".direnv/"];
 
 /// Return the built-in `(flag, arity)` table for a normalized tool name.
@@ -1202,25 +1205,23 @@ fn matches_class_rule(
     true
 }
 
-fn is_builtin_bulk_invocation(parsed: &ParsedToolArgs, ctx: &ShimClassifyContext<'_>) -> bool {
-    if parsed.raw_before_ddash.iter().any(|arg| {
+fn is_builtin_direnv_context(ctx: &ShimClassifyContext<'_>) -> bool {
+    BUILTIN_DIRENV_ENV_VARS
+        .iter()
+        .any(|var| (ctx.env_present)(var))
+        || ctx.ancestors.iter().any(|comm| {
+            let needle = normalize_process_name(comm);
+            BUILTIN_DIRENV_ANCESTORS.contains(&needle.as_str())
+        })
+}
+
+fn has_builtin_bulk_arg(parsed: &ParsedToolArgs) -> bool {
+    parsed.raw_before_ddash.iter().any(|arg| {
         let text = arg.to_string_lossy();
         text == ".direnv"
             || BUILTIN_BULK_ARG_SUBSTRINGS
                 .iter()
                 .any(|needle| text.contains(needle))
-    }) {
-        return true;
-    }
-    if BUILTIN_BULK_ENV_VARS
-        .iter()
-        .any(|var| (ctx.env_present)(var))
-    {
-        return true;
-    }
-    ctx.ancestors.iter().any(|comm| {
-        let needle = normalize_process_name(comm);
-        BUILTIN_BULK_ANCESTORS.contains(&needle.as_str())
     })
 }
 
@@ -1239,7 +1240,18 @@ pub fn resolve_priority_class(
         }
     }
     if rule.builtin_class_rules {
-        if is_builtin_bulk_invocation(parsed, ctx) {
+        if is_builtin_direnv_context(ctx) {
+            return if ctx.is_stderr_tty {
+                if rule.class == PriorityClass::Normal {
+                    PriorityClass::Interactive
+                } else {
+                    rule.class
+                }
+            } else {
+                PriorityClass::Batch
+            };
+        }
+        if has_builtin_bulk_arg(parsed) {
             return PriorityClass::Batch;
         }
         if rule.class == PriorityClass::Normal && ctx.is_interactive_tty {
@@ -1689,6 +1701,7 @@ mod tests {
             env_present: &direnv_env,
             ancestors: &ancestors,
             is_interactive_tty: false,
+            is_stderr_tty: false,
             cwd: Some(Path::new("/repo")),
             probe_path: &probe,
             nix_store_prefix: Path::new(DEFAULT_NIX_STORE_PREFIX),
@@ -1884,5 +1897,157 @@ mod tests {
             assert!(human.contains(&format!("decision:   {}", case.expected_decision)));
             assert!(human.contains(&format!("tool:       {}", case.tool)));
         }
+    }
+
+    #[test]
+    fn direnv_tty_priority_and_nix_print_dev_env_fast_lane_classification() {
+        let no_env = |_: &str| false;
+        let direnv_env = |k: &str| k == "DIRENV_IN_ENVRC";
+        let direnv_ancestors = ["nix".to_string(), "direnv".to_string()];
+        let nix_direnv_ancestors = ["bash".to_string(), "nix-direnv".to_string()];
+
+        let nix_rule = ShimToolConfig {
+            subcommands: vec![
+                SubcommandPattern::Single("build".to_string()),
+                SubcommandPattern::Single("develop".to_string()),
+            ],
+            fast_lane_subcommands: vec![SubcommandPattern::Single("print-dev-env".to_string())],
+            skip_plus_prefix: false,
+            ..ShimToolConfig::default()
+        };
+
+        let print_dev_env_args = os_args(&[
+            "--option",
+            "warn-dirty",
+            "false",
+            "print-dev-env",
+            "--profile",
+            "/repo/.direnv/flake-profile-1",
+            ".#devShells.aarch64-darwin.default",
+        ]);
+        let direnv_build_args = os_args(&[
+            "build",
+            "--out-link",
+            "/repo/.direnv/flake-profile-1",
+            ".#devShells",
+        ]);
+
+        // 1. TTY-attached direnv (`stdin` non-TTY, `stderr` TTY) via DIRENV_IN_ENVRC,
+        // `direnv` ancestor, or `nix-direnv` ancestor classifies as Interactive even when
+        // `.direnv/` paths appear in argv.
+        for (label, env_fn, ancestors) in [
+            (
+                "DIRENV_IN_ENVRC",
+                &direnv_env as &dyn Fn(&str) -> bool,
+                &[][..],
+            ),
+            (
+                "direnv ancestor",
+                &no_env as &dyn Fn(&str) -> bool,
+                &direnv_ancestors[..],
+            ),
+            (
+                "nix-direnv ancestor",
+                &no_env as &dyn Fn(&str) -> bool,
+                &nix_direnv_ancestors[..],
+            ),
+        ] {
+            let tty_ctx = ShimClassifyContext {
+                env_class: None,
+                env_present: env_fn,
+                ancestors,
+                is_interactive_tty: false,
+                is_stderr_tty: true,
+                cwd: None,
+                probe_path: &missing_probe,
+                nix_store_prefix: Path::new(DEFAULT_NIX_STORE_PREFIX),
+            };
+
+            let fast = classify_shim_invocation("nix", &print_dev_env_args, &nix_rule, &tty_ctx);
+            assert_eq!(fast.decision, ShimDecision::FastLane, "{label}");
+            assert_eq!(fast.subcommand.as_deref(), Some("print-dev-env"), "{label}");
+            assert_eq!(fast.priority, PriorityClass::Interactive, "{label}");
+            assert_eq!(fast.reason, "fast-lane-subcommand:print-dev-env", "{label}");
+
+            let gated = classify_shim_invocation("nix", &direnv_build_args, &nix_rule, &tty_ctx);
+            assert_eq!(
+                gated.decision,
+                ShimDecision::Gate(GateSpec {
+                    priority: PriorityClass::Interactive,
+                }),
+                "{label}"
+            );
+            assert_eq!(gated.priority, PriorityClass::Interactive, "{label}");
+
+            // 2. Headless/subagent direnv (`!is_stderr_tty`) remains Batch for both fast-lane
+            // and heavy-gated invocations.
+            let headless_ctx = ShimClassifyContext {
+                is_stderr_tty: false,
+                ..tty_ctx
+            };
+            let fast_headless =
+                classify_shim_invocation("nix", &print_dev_env_args, &nix_rule, &headless_ctx);
+            assert_eq!(fast_headless.decision, ShimDecision::FastLane, "{label}");
+            assert_eq!(fast_headless.priority, PriorityClass::Batch, "{label}");
+
+            let gated_headless =
+                classify_shim_invocation("nix", &direnv_build_args, &nix_rule, &headless_ctx);
+            assert_eq!(
+                gated_headless.decision,
+                ShimDecision::Gate(GateSpec {
+                    priority: PriorityClass::Batch,
+                }),
+                "{label}"
+            );
+        }
+
+        // 3. Non-direnv invocation with stdin non-TTY and stderr TTY stays Normal (no false
+        // interactive promotion for piped commands).
+        let piped_stderr_tty = ShimClassifyContext {
+            env_class: None,
+            env_present: &no_env,
+            ancestors: &[],
+            is_interactive_tty: false,
+            is_stderr_tty: true,
+            cwd: None,
+            probe_path: &missing_probe,
+            nix_store_prefix: Path::new(DEFAULT_NIX_STORE_PREFIX),
+        };
+        let piped_build = classify_shim_invocation(
+            "nix",
+            &os_args(&["build", ".#pkg"]),
+            &nix_rule,
+            &piped_stderr_tty,
+        );
+        assert_eq!(
+            piped_build.decision,
+            ShimDecision::Gate(GateSpec {
+                priority: PriorityClass::Normal,
+            })
+        );
+        let piped_print_dev_env = classify_shim_invocation(
+            "nix",
+            &os_args(&["print-dev-env"]),
+            &nix_rule,
+            &piped_stderr_tty,
+        );
+        assert_eq!(piped_print_dev_env.decision, ShimDecision::FastLane);
+        assert_eq!(piped_print_dev_env.priority, PriorityClass::Normal);
+
+        // 4. Explicit FLOODGATE_CLASS still takes precedence over TTY-attached direnv.
+        let override_ctx = ShimClassifyContext {
+            env_class: Some("batch"),
+            env_present: &direnv_env,
+            ancestors: &direnv_ancestors,
+            is_interactive_tty: false,
+            is_stderr_tty: true,
+            cwd: None,
+            probe_path: &missing_probe,
+            nix_store_prefix: Path::new(DEFAULT_NIX_STORE_PREFIX),
+        };
+        let overridden =
+            classify_shim_invocation("nix", &print_dev_env_args, &nix_rule, &override_ctx);
+        assert_eq!(overridden.decision, ShimDecision::FastLane);
+        assert_eq!(overridden.priority, PriorityClass::Batch);
     }
 }
