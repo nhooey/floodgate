@@ -1,0 +1,5 @@
+disk_check_path: /var
+low_disk_threshold_gib: 42.5
+gate:
+  min_human_idle: 20m
+  require_ac: true

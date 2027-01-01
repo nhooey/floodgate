@@ -9,7 +9,7 @@ license = "MIT"
 cel = { version = "0.16", features = ["chrono"] }
 chrono = { version = "0.4", default-features = false }
 clap = { version = "4", features = ["derive", "env"] }
-cli-plugin-config = { git = "https://github.com/nhooey/cli-plugins.git", rev = "e0ca2487d45c30916c28254be503b7a57f0ac506" }
+cli-plugin-config = { git = "https://github.com/nhooey/cli-plugins.git", rev = "a3b75a0ab0f189520024b4ec15e863dae47f153e" }
 etcetera = "0.8"
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 glob-match = "0.2"

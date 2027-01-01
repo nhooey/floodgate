@@ -1,0 +1,39 @@
+# Default configuration for idle-maintenance.
+# Override individual keys in $XDG_CONFIG_HOME/idle-maintenance/config.yaml
+# or with IDLE_MAINTENANCE__<SECTION>__<KEY>=<value> environment variables.
+
+# Cleanup IR schema version (allowed: 1).
+schema_version: 1
+
+# Directory holding cooldown stamps/ and queue.d/ drop-in tickets
+# (path, or null to resolve $XDG_STATE_HOME/idle-maintenance).
+state_dir: null
+
+# Filesystem path probed via statvfs for available space in GiB (non-empty path).
+disk_check_path: /
+
+# Global free-space threshold activating task low_disk_interval overrides
+# (positive finite number in GiB, or null to disable global low-disk acceleration).
+low_disk_threshold_gib: null
+
+# Idle-admission gate settings forwarded to `floodgate run --class idle --try`.
+gate:
+  # Executable name or path for the floodgate binary (non-empty string).
+  floodgate_bin: floodgate
+  # Override for the floodgate daemon Unix domain socket path (path, or null for XDG default).
+  socket: null
+  # Override for the floodgate daemon atomic JSON status file path (path, or null for XDG default).
+  status_file: null
+  # Minimum continuous human-idle duration required before admitting tasks
+  # (non-negative humantime duration such as 0s, 30s, 10m, or 1h; unit: duration).
+  min_human_idle: 10m
+  # Require AC power before admitting idle maintenance tasks (boolean: true or false).
+  require_ac: false
+  # Treat hosts with no interactive, graphical, or TTY session as idle (boolean: true or false).
+  headless_is_idle: true
+  # Skip macOS `taskpolicy` QoS wrapping when invoking floodgate (boolean: true or false).
+  no_taskpolicy: false
+
+# Declarative recurring maintenance tasks evaluated in ascending (priority, id) order
+# (list of task mappings; overriding in a higher layer replaces the entire list).
+tasks: []
