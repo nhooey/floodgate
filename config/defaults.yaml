@@ -186,10 +186,11 @@ shims:
       - build
       - develop
       - shell
-      - print-dev-env
       - [flake, check]
       - [profile, install]
       - [profile, upgrade]
+    fast-lane-subcommands:
+      - print-dev-env
     passthrough-subcommands:
       - eval
       - fmt

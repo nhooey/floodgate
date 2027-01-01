@@ -713,6 +713,9 @@ impl E5CorpusFixtures {
 #[case::nix_shell_short_c("nix", &["shell", "nixpkgs#jq", "-c", "jq", "."], Expected::Passthrough, Some("shell"), false, None, PriorityClass::Normal)]
 #[case::nix_run_with_extra_experimental("nix", &["--extra-experimental-features", "nix-command flakes", "run", "nixpkgs#hello", "--", "--version"], Expected::Passthrough, Some("run"), false, None, PriorityClass::Normal)]
 #[case::nix_build_dry_run("nix", &["build", "--dry-run", ".#default"], Expected::Passthrough, Some("build"), false, None, PriorityClass::Normal)]
+// --- 2 nix fast-lane subcommands ---
+#[case::nix_print_dev_env("nix", &["print-dev-env"], Expected::FastLane, Some("print-dev-env"), false, Some("fast-lane-subcommand:print-dev-env"), PriorityClass::Normal)]
+#[case::nix_print_dev_env_direnv_profile("nix", &["--option", "warn-dirty", "false", "print-dev-env", "--profile", "{direnv_out_1}"], Expected::FastLane, Some("print-dev-env"), true, Some("fast-lane-subcommand:print-dev-env"), PriorityClass::Batch)]
 // --- 5 cargo fast-lane + passthrough ---
 #[case::cargo_nightly_pkg_check("cargo", &["+nightly", "-p", "foo", "check"], Expected::FastLane, Some("check"), false, None, PriorityClass::Normal)]
 #[case::cargo_check_all_targets("cargo", &["check", "--all-targets"], Expected::FastLane, Some("check"), false, None, PriorityClass::Normal)]
@@ -790,7 +793,7 @@ fn shim_e5_corpus_case(
 
     let no_env = |_: &str| false;
     let direnv_env = |k: &str| k == "DIRENV_IN_ENVRC";
-    let direnv_ancestors = vec!["nix".to_string(), "direnv".to_string()];
+    let direnv_ancestors = ["nix".to_string(), "direnv".to_string()];
 
     let os_args: Vec<OsString> = raw_args.iter().map(|a| fixtures.expand_arg(a)).collect();
     let ctx = ShimClassifyContext {
@@ -798,6 +801,7 @@ fn shim_e5_corpus_case(
         env_present: if direnv_ctx { &direnv_env } else { &no_env },
         ancestors: if direnv_ctx { &direnv_ancestors } else { &[] },
         is_interactive_tty: false,
+        is_stderr_tty: false,
         cwd: Some(&fixtures.repo_dir),
         probe_path: &probe_fs_path,
         nix_store_prefix: &fixtures.store_prefix,
@@ -841,12 +845,13 @@ fn shim_e5_corpus_boundary_checks_drv_symlink_and_mixed_targets_stay_gated() {
     let cfg = Config::default();
     let nix_rule = &cfg.shims["nix"];
     let direnv_env = |k: &str| k == "DIRENV_IN_ENVRC";
-    let direnv_ancestors = vec!["nix".to_string(), "direnv".to_string()];
+    let direnv_ancestors = ["nix".to_string(), "direnv".to_string()];
     let ctx_direnv = ShimClassifyContext {
         env_class: None,
         env_present: &direnv_env,
         ancestors: &direnv_ancestors,
         is_interactive_tty: false,
+        is_stderr_tty: false,
         cwd: Some(&fixtures.repo_dir),
         probe_path: &probe_fs_path,
         nix_store_prefix: &fixtures.store_prefix,
@@ -873,4 +878,99 @@ fn shim_e5_corpus_boundary_checks_drv_symlink_and_mixed_targets_stay_gated() {
     );
     assert!(matches!(mixed_res.decision, ShimDecision::Gate(_)));
     assert_eq!(mixed_res.priority, PriorityClass::Batch);
+}
+
+#[test]
+fn shim_nix_print_dev_env_uses_fast_lane_and_direnv_stderr_tty_sets_priority() {
+    let cfg = Config::default();
+    let nix_rule = &cfg.shims["nix"];
+    let direnv_env = |k: &str| k == "DIRENV_IN_ENVRC";
+    let direnv_ancestors = ["nix".to_string(), "direnv".to_string()];
+    let print_args: Vec<OsString> = [
+        "print-dev-env",
+        "--profile",
+        "/repo/.direnv/flake-profile-1",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+
+    let tty_direnv_ctx = ShimClassifyContext {
+        env_class: None,
+        env_present: &direnv_env,
+        ancestors: &direnv_ancestors,
+        is_interactive_tty: false,
+        is_stderr_tty: true,
+        cwd: None,
+        probe_path: &probe_fs_path,
+        nix_store_prefix: Path::new(DEFAULT_NIX_STORE_PREFIX),
+    };
+    let tty_res = classify_shim_invocation("nix", &print_args, nix_rule, &tty_direnv_ctx);
+    assert_eq!(tty_res.decision, ShimDecision::FastLane);
+    assert_eq!(tty_res.priority, PriorityClass::Interactive);
+
+    let headless_direnv_ctx = ShimClassifyContext {
+        is_stderr_tty: false,
+        ..tty_direnv_ctx
+    };
+    let headless_res = classify_shim_invocation("nix", &print_args, nix_rule, &headless_direnv_ctx);
+    assert_eq!(headless_res.decision, ShimDecision::FastLane);
+    assert_eq!(headless_res.priority, PriorityClass::Batch);
+
+    // End-to-end: `nix print-dev-env` bypasses a saturated heavy slot via the bounded fast lane.
+    let tmp = TempDir::new().unwrap();
+    let tel = FakeTelemetry::nominal();
+    let mut policy = fast_test_policy(1);
+    policy.concurrency.fast_lane_max_slots = 2;
+    let (paths, handle) =
+        start_test_daemon_with_policy(&tmp, tel, policy, Duration::from_millis(25));
+
+    let real_dir = tmp.path().join("real");
+    fs::create_dir_all(&real_dir).unwrap();
+    let real_nix = real_dir.join("nix");
+    fs::write(&real_nix, include_str!("../fixtures/shims/fakenix.sh")).unwrap();
+    fs::set_permissions(&real_nix, fs::Permissions::from_mode(0o755)).unwrap();
+    let path_env = std::env::join_paths([&real_dir]).unwrap();
+
+    let mut heavy = TestClient::connect_and_acquire(&paths.socket_path, "saturated-heavy-build");
+    assert!(matches!(heavy.next_msg(), ServerMessage::Granted { .. }));
+
+    let out = isolated_floodgate_cmd(tmp.path())
+        .env("PATH", &path_env)
+        .env("DIRENV_IN_ENVRC", "1")
+        .env("FLOODGATE_NO_TASKPOLICY", "1")
+        .args([
+            "--socket",
+            paths.socket_path.to_str().unwrap(),
+            "--status-file",
+            paths.status_file.to_str().unwrap(),
+            "--jobserver-fifo",
+            paths.jobserver_fifo.to_str().unwrap(),
+            "shim",
+            "nix",
+            "--",
+            "print-dev-env",
+            "--profile",
+            "/repo/.direnv/flake-profile-1",
+        ])
+        .output()
+        .expect("run fast-lane nix print-dev-env shim");
+    assert!(
+        out.status.success(),
+        "nix print-dev-env fast-lane shim failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("role=fast_lane"),
+        "expected role=fast_lane bypass, got: {stdout}"
+    );
+    assert!(
+        out.stderr.is_empty(),
+        "fast-lane nix print-dev-env must not wait on saturated heavy slot, got stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    drop(heavy);
+    handle.stop().unwrap();
 }

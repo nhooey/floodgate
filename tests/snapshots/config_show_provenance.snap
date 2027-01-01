@@ -140,11 +140,12 @@ shims:
       -I: 1  # defaults
       -f: 1  # defaults
   nix:
+    fast-lane-subcommands: [print-dev-env]  # defaults
     inject-jobserver: false  # defaults
     passthrough-flags: ["--dry-run", "--version", "--help"]  # defaults
     passthrough-subcommands: [eval, fmt, [flake, metadata], [flake, show], [flake, info], path-info, search, [derivation, show], [develop, "--command"], [develop, "-c"], [shell, "--command"], [shell, "-c"], run, help]  # defaults
     skip-plus-prefix: false  # defaults
-    subcommands: [build, develop, shell, print-dev-env, [flake, check], [profile, install], [profile, upgrade]]  # defaults
+    subcommands: [build, develop, shell, [flake, check], [profile, install], [profile, upgrade]]  # defaults
     value-flags:
       --arg: 2  # defaults
       --argstr: 2  # defaults
