@@ -1,0 +1,3 @@
+schema_version: 1
+disk_check_path: /
+disk_check_path: /var

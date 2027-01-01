@@ -6,7 +6,7 @@ Native macOS- and Linux-aware Rust resource coordination daemon, heavy-command g
 ## Layout
 
 - **`flake.nix`:** root `flake-parts` entrypoint exporting `packages`, `lib.mkShimDir`, `darwinModules`, `nixosModules`, `homeManagerModules`, and opt-in Linux `systemd-nspawn` tests under `legacyPackages.<linux-system>.tests.*`, with `dev/` partitioned for `checks`, `devShells`, and `formatter`.
-- **`config/defaults.yaml`:** embedded `kebab-case` default configuration loaded and merged via `cli-plugin-config`.
+- **`config/defaults.yaml` and `config/idle-maintenance.default.yaml`:** embedded default configurations for `floodgate` (`kebab-case`) and `idle-maintenance` (`snake_case`), loaded and merged via `cli-plugin-config`.
 - **`dev/`:** partitioned development sub-flake (`dev/flake.nix` and `dev/flake-module.nix`) providing the dev shell, `treefmt-nix` formatting, Crane checks, Nix module evaluation checks, and the `mkShimDir` check.
 - **`nix/crane.nix`:** shared Crane build and check definitions invoked by `flake.nix` and `dev/flake-module.nix`.
 - **`nix/modules/`:** exported Nix modules and their shared helpers:

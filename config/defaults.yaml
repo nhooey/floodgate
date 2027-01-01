@@ -2,8 +2,12 @@
 # Override individual keys in $XDG_CONFIG_HOME/floodgate/config.yaml
 # or with FLOODGATE__<SECTION>__<KEY>=<value> environment variables.
 
+# Config schema version (allowed: 1).
 schema-version: 1
+# Optional override directory for daemon.sock, jobserver.fifo, and status.json (path or null;
+# null resolves to $XDG_RUNTIME_DIR/floodgate and $XDG_STATE_HOME/floodgate).
 runtime-dir: null
+# Optional directory holding multi-call shim symlinks (path or null).
 shim-dir: null
 
 # Process names recognized as potential GNU Make FIFO jobserver token holders.

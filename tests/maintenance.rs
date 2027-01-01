@@ -6,7 +6,7 @@ use floodgate::core::{
 use floodgate::daemon::{DaemonConfig, DaemonHandle, spawn_daemon_with_idle_telemetry};
 use floodgate::idle::{HumanIdleReading, MockIdleTelemetry, PowerSource};
 use floodgate::maintenance::{
-    DrainItemOutcome, DrainReport, MaintenanceStatus, queue_dir, read_stamp,
+    DrainItemOutcome, DrainReport, MaintenanceConfig, MaintenanceStatus, queue_dir, read_stamp,
 };
 use floodgate::paths::GatePaths;
 use floodgate::protocol::StatusSnapshot;
@@ -156,6 +156,219 @@ impl MaintenanceHarness {
     fn stop(self) {
         self.daemon.stop().unwrap();
     }
+}
+
+fn isolated_maintenance_cmd(xdg_config_home: &Path) -> Command {
+    let mut cmd = Command::new(MAINT_BIN);
+    for (key, _) in std::env::vars() {
+        if key.starts_with("IDLE_MAINTENANCE__") {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env("XDG_CONFIG_HOME", xdg_config_home);
+    cmd
+}
+
+#[test]
+fn cli_config_print_default_show_provenance_and_check() {
+    let tmp = TempDir::new().unwrap();
+    let empty_xdg = tmp.path().join("empty-xdg");
+    fs::create_dir_all(&empty_xdg).unwrap();
+    let fixtures = fixtures_dir();
+
+    // 1. Both `config show --defaults` and legacy `config print-default` emit tracked
+    //    config/idle-maintenance.default.yaml byte-for-byte.
+    for args in [
+        vec!["config", "show", "--defaults"],
+        vec!["config", "print-default"],
+    ] {
+        let default_out = isolated_maintenance_cmd(&empty_xdg)
+            .args(&args)
+            .output()
+            .expect("run defaults output command");
+        assert!(
+            default_out.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&default_out.stderr)
+        );
+        let default_yaml = String::from_utf8(default_out.stdout).unwrap();
+        assert_eq!(
+            default_yaml,
+            include_str!("../config/idle-maintenance.default.yaml")
+        );
+        let parsed_default =
+            MaintenanceConfig::from_yaml_str(&default_yaml).expect("default YAML should parse");
+        assert_eq!(parsed_default, MaintenanceConfig::default());
+    }
+
+    // 2. config check and config show succeed with no user file and annotate `# defaults`.
+    let no_user_check = isolated_maintenance_cmd(&empty_xdg)
+        .args(["config", "check"])
+        .output()
+        .expect("run config check with no user file");
+    assert!(
+        no_user_check.status.success(),
+        "config check without user file failed: {}",
+        String::from_utf8_lossy(&no_user_check.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&no_user_check.stdout).trim(),
+        "config ok"
+    );
+
+    let no_user_show = isolated_maintenance_cmd(&empty_xdg)
+        .args(["config", "show"])
+        .output()
+        .expect("run config show with no user file");
+    assert!(
+        no_user_show.status.success(),
+        "config show without user file failed: {}",
+        String::from_utf8_lossy(&no_user_show.stderr)
+    );
+    let shown_default = String::from_utf8(no_user_show.stdout).unwrap();
+    assert!(
+        shown_default.contains("# defaults"),
+        "expected defaults provenance annotations:\n{shown_default}"
+    );
+    assert_eq!(
+        MaintenanceConfig::from_yaml_str(&shown_default).expect("shown defaults should parse"),
+        MaintenanceConfig::default()
+    );
+
+    // 3. config check rejects invalid configs and accepts valid ones.
+    let invalid_path = fixtures.join("invalid-unknown-field.yaml");
+    let invalid_check = isolated_maintenance_cmd(&empty_xdg)
+        .args([
+            "config",
+            "check",
+            "--config",
+            invalid_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run config check on invalid file");
+    assert!(!invalid_check.status.success());
+
+    // 4. config show merges sparse file, IDLE_MAINTENANCE__* env, and CLI overrides with provenance.
+    let sparse_path = fixtures.join("sparse-override.yaml");
+    let custom_socket = tmp.path().join("custom.sock");
+    let custom_status = tmp.path().join("custom-status.json");
+    let custom_state = tmp.path().join("custom-state");
+    let show_out = isolated_maintenance_cmd(&empty_xdg)
+        .args([
+            "--config",
+            sparse_path.to_str().unwrap(),
+            "--state-dir",
+            custom_state.to_str().unwrap(),
+            "--socket",
+            custom_socket.to_str().unwrap(),
+            "--status-file",
+            custom_status.to_str().unwrap(),
+            "--floodgate-bin",
+            "/usr/local/bin/floodgate",
+            "config",
+            "show",
+        ])
+        .env("IDLE_MAINTENANCE__GATE__MIN_HUMAN_IDLE", "15m")
+        .env("IDLE_MAINTENANCE__GATE__NO_TASKPOLICY", "true")
+        .output()
+        .expect("run layered config show");
+    assert!(
+        show_out.status.success(),
+        "layered config show failed: {}",
+        String::from_utf8_lossy(&show_out.stderr)
+    );
+    let shown_layered = String::from_utf8(show_out.stdout).unwrap();
+    assert!(
+        shown_layered.contains("# defaults"),
+        "expected defaults provenance:\n{shown_layered}"
+    );
+    assert!(
+        shown_layered.contains("# user:"),
+        "expected user provenance:\n{shown_layered}"
+    );
+    assert!(
+        shown_layered.contains("# env: IDLE_MAINTENANCE__GATE__MIN_HUMAN_IDLE"),
+        "expected env provenance:\n{shown_layered}"
+    );
+    assert!(
+        shown_layered.contains("# env: IDLE_MAINTENANCE__GATE__NO_TASKPOLICY"),
+        "expected env provenance:\n{shown_layered}"
+    );
+    assert!(
+        shown_layered.contains("# cli: --set"),
+        "expected cli override provenance:\n{shown_layered}"
+    );
+    let parsed_layered =
+        MaintenanceConfig::from_yaml_str(&shown_layered).expect("layered shown YAML should parse");
+    assert_eq!(parsed_layered.state_dir, Some(custom_state));
+    assert_eq!(parsed_layered.disk_check_path, PathBuf::from("/var"));
+    assert_eq!(parsed_layered.low_disk_threshold_gib, Some(42.5));
+    assert_eq!(
+        parsed_layered.gate.floodgate_bin,
+        "/usr/local/bin/floodgate"
+    );
+    assert_eq!(parsed_layered.gate.socket, Some(custom_socket));
+    assert_eq!(parsed_layered.gate.status_file, Some(custom_status));
+    assert_eq!(
+        parsed_layered.gate.min_human_idle,
+        Duration::from_secs(15 * 60)
+    );
+    assert!(parsed_layered.gate.require_ac);
+    assert!(parsed_layered.gate.headless_is_idle);
+    assert!(parsed_layered.gate.no_taskpolicy);
+
+    // 5. config show without --config discovers $XDG_CONFIG_HOME/idle-maintenance/config.yaml.
+    let xdg_dir = tmp.path().join("xdg");
+    let xdg_app_dir = xdg_dir.join("idle-maintenance");
+    fs::create_dir_all(&xdg_app_dir).unwrap();
+    fs::copy(&sparse_path, xdg_app_dir.join("config.yaml")).unwrap();
+    let xdg_show = isolated_maintenance_cmd(&xdg_dir)
+        .args(["config", "show"])
+        .output()
+        .expect("run config show with XDG_CONFIG_HOME");
+    assert!(
+        xdg_show.status.success(),
+        "XDG config show failed: {}",
+        String::from_utf8_lossy(&xdg_show.stderr)
+    );
+    let xdg_yaml = String::from_utf8(xdg_show.stdout).unwrap();
+    assert!(
+        xdg_yaml.contains("# user:"),
+        "expected XDG user provenance:\n{xdg_yaml}"
+    );
+    let parsed_xdg = MaintenanceConfig::from_yaml_str(&xdg_yaml).expect("XDG YAML should parse");
+    assert_eq!(parsed_xdg.disk_check_path, PathBuf::from("/var"));
+    assert_eq!(parsed_xdg.low_disk_threshold_gib, Some(42.5));
+    assert_eq!(parsed_xdg.gate.min_human_idle, Duration::from_secs(20 * 60));
+    assert!(parsed_xdg.gate.require_ac);
+
+    // 6. config show with recurring tasks preserves task entries with provenance and round-trips.
+    let valid_ir_path = fixtures.join("valid-ir.yaml");
+    let tasks_show = isolated_maintenance_cmd(&empty_xdg)
+        .args([
+            "--config",
+            valid_ir_path.to_str().unwrap(),
+            "config",
+            "show",
+        ])
+        .output()
+        .expect("run config show with recurring tasks");
+    assert!(
+        tasks_show.status.success(),
+        "config show with tasks failed: {}",
+        String::from_utf8_lossy(&tasks_show.stderr)
+    );
+    let tasks_yaml = String::from_utf8(tasks_show.stdout).unwrap();
+    assert!(
+        tasks_yaml.contains("tasks:  # user:"),
+        "expected user provenance on tasks:\n{tasks_yaml}"
+    );
+    let parsed_tasks = MaintenanceConfig::from_yaml_str(&tasks_yaml)
+        .expect("shown YAML with recurring tasks should round-trip");
+    assert_eq!(
+        parsed_tasks,
+        MaintenanceConfig::load_file(&valid_ir_path).expect("valid-ir.yaml should load")
+    );
 }
 
 #[test]

@@ -1,8 +1,10 @@
 use clap::{Parser, Subcommand};
+use cli_plugin_config::Loaded;
 use floodgate::maintenance::{
-    FloodgateExecutor, IR_SCHEMA_VERSION, InsideGateExecutor, MaintenanceConfig, QueueTicket,
-    available_disk_gib, compute_status, drain_due_work, enqueue_ticket, format_drain_report,
-    format_maintenance_status, load_queue_tickets, load_stamps, now_secs,
+    FloodgateExecutor, IR_SCHEMA_VERSION, InsideGateExecutor, MAINTENANCE_DEFAULTS_YAML,
+    MaintenanceConfig, MaintenanceError, QueueTicket, available_disk_gib, compute_status,
+    drain_due_work, enqueue_ticket, format_drain_report, format_maintenance_status,
+    load_queue_tickets, load_stamps, now_secs,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -40,9 +42,13 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum ConfigCommands {
-    /// Print the effective YAML configuration to stdout.
-    Show,
-    /// Print the default YAML configuration to stdout.
+    /// Print the effective YAML configuration with per-key provenance annotations (or embedded defaults with `--defaults`).
+    Show {
+        /// Emit the embedded `config/idle-maintenance.default.yaml` verbatim without merging user or env layers.
+        #[arg(long)]
+        defaults: bool,
+    },
+    /// Print the embedded default YAML configuration to stdout (legacy alias for `config show --defaults`).
     PrintDefault,
     /// Load and validate the YAML configuration file.
     Check,
@@ -107,19 +113,47 @@ enum Commands {
     },
 }
 
-fn load_effective_config(cli: &Cli) -> Result<MaintenanceConfig, String> {
-    let mut cfg = MaintenanceConfig::load(cli.config.as_deref()).map_err(|e| e.to_string())?;
-    if let Some(ref sock) = cli.socket {
-        cfg.gate.socket = Some(sock.clone());
-    }
-    if let Some(ref status) = cli.status_file {
-        cfg.gate.status_file = Some(status.clone());
-    }
-    if let Some(ref bin) = cli.floodgate_bin {
-        cfg.gate.floodgate_bin = bin.clone();
-    }
-    cfg.validate().map_err(|e| e.to_string())?;
-    Ok(cfg)
+fn cli_set_string(key: &str, value: &str) -> Result<String, MaintenanceError> {
+    let encoded = serde_json::to_string(value).map_err(|err| {
+        MaintenanceError::Validation(format!("failed to encode CLI override `{key}`: {err}"))
+    })?;
+    Ok(format!("{key}={encoded}"))
+}
+
+fn cli_sets(cli: &Cli) -> Result<Vec<String>, MaintenanceError> {
+    let path_overrides = [
+        ("state_dir", "--state-dir", cli.state_dir.as_deref()),
+        ("gate.socket", "--socket", cli.socket.as_deref()),
+        (
+            "gate.status_file",
+            "--status-file",
+            cli.status_file.as_deref(),
+        ),
+    ];
+    path_overrides
+        .into_iter()
+        .filter_map(|(key, flag, path)| path.map(|p| (key, flag, p)))
+        .map(|(key, flag, path)| {
+            let raw = path.to_str().ok_or_else(|| {
+                MaintenanceError::Validation(format!("invalid non-UTF-8 {flag} path"))
+            })?;
+            cli_set_string(key, raw)
+        })
+        .chain(
+            cli.floodgate_bin
+                .as_deref()
+                .map(|bin| cli_set_string("gate.floodgate_bin", bin)),
+        )
+        .collect()
+}
+
+fn load_effective_loaded(cli: &Cli) -> Result<Loaded<MaintenanceConfig>, MaintenanceError> {
+    let sets = cli_sets(cli)?;
+    MaintenanceConfig::load_loaded(cli.config.as_deref(), &sets)
+}
+
+fn load_effective_config(cli: &Cli) -> Result<MaintenanceConfig, MaintenanceError> {
+    load_effective_loaded(cli).map(|loaded| loaded.value)
 }
 
 fn main() -> ExitCode {
@@ -127,19 +161,13 @@ fn main() -> ExitCode {
 
     match &cli.command {
         Commands::Config { action } => match action {
-            ConfigCommands::Show => match load_effective_config(&cli)
-                .and_then(|cfg| cfg.to_yaml_string().map_err(|e| e.to_string()))
+            ConfigCommands::Show { defaults: true } | ConfigCommands::PrintDefault => {
+                print!("{MAINTENANCE_DEFAULTS_YAML}");
+                ExitCode::SUCCESS
+            }
+            ConfigCommands::Show { defaults: false } => match load_effective_loaded(&cli)
+                .and_then(|loaded| MaintenanceConfig::render_annotated_yaml(&loaded))
             {
-                Ok(yaml) => {
-                    print!("{yaml}");
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("idle-maintenance config error: {err}");
-                    ExitCode::FAILURE
-                }
-            },
-            ConfigCommands::PrintDefault => match MaintenanceConfig::default().to_yaml_string() {
                 Ok(yaml) => {
                     print!("{yaml}");
                     ExitCode::SUCCESS

@@ -355,7 +355,7 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 [[package]]
 name = "cli-plugin-config"
 version = "0.1.0"
-source = "git+https://github.com/nhooey/cli-plugins.git?rev=e0ca2487d45c30916c28254be503b7a57f0ac506#e0ca2487d45c30916c28254be503b7a57f0ac506"
+source = "git+https://github.com/nhooey/cli-plugins.git?rev=a3b75a0ab0f189520024b4ec15e863dae47f153e#a3b75a0ab0f189520024b4ec15e863dae47f153e"
 dependencies = [
  "etcetera",
  "figment",
